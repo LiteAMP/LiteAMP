@@ -34,6 +34,18 @@ On macOS and Linux, use Apache 2.4, a matching PHP CLI and PHP-FPM, and the PDO 
 
 Use **About LiteAMP** to check the installed version, platform and architecture. Press **?** for keyboard shortcuts or **Ctrl+K** (**⌘K** on macOS) to search the workspace. **Alt+T** opens a terminal and **Alt+L** opens logs.
 
+## Discover existing sites
+
+If you keep several sites in one folder, add them together from **Projects → Discover projects**. For a single site, **Add project → Existing folder** still works.
+
+1. Select **Choose folder** and pick the parent of your sites, such as `D:\Sites`. LiteAMP remembers this folder. It checks for new sites when you open Projects or bring that page back into focus. Use **Scan again** to refresh the list manually.
+2. Review each suggested document root and local URL. LiteAMP looks for `index.php` or `index.html` in `public`, `web`, `htdocs`, `public_html` and finally the project folder. For example, `Sites/Orchard/public/index.php` becomes a site rooted at `Sites/Orchard/public`.
+3. Select the sites you trust and choose **Add projects**. LiteAMP registers the folders in place. It leaves your source files, current selection and running services alone. New projects start stopped, using the workspace PHP version and separate high HTTP ports. For an existing CMS, configure the database, mail and local URLs before starting it.
+
+Discovery checks up to 512 entries at the top level and offers up to 64 sites at once. It skips hidden names beginning with a dot, dependency folders, links, junctions, previously added sites and projects you removed. To restore a removed site, add the folder manually. **Turn off discovery** forgets the parent folder and keeps your projects.
+
+[Preview the discovery list](screenshots/discovery.png)
+
 ## Run sites side by side
 
 For example, you can compare a Joomla extension on two local installs using different PHP builds.
@@ -50,29 +62,42 @@ Existing projects keep their previous defaults. If two use the same database or 
 
 ### Legacy PHP for Joomla 3
 
-For an existing Joomla 3.10 site, try **PHP 7.4.33** first. We tested Joomla 3.10.12 with that build, Apache and MySQL on Windows. [PHP 5 and 7 have reached end of life](https://www.php.net/eol.php). Use them only with trusted local projects and keep them off public networks.
+For Joomla 3.10, choose **PHP 7.4.33**. We tested Joomla 3.10.12 with that build, Apache and MySQL on Windows. [Joomla 3](https://downloads.joomla.org/cms/joomla3) and [PHP 5 and 7](https://www.php.net/eol.php) are out of support. Use them only with trusted local projects and keep them off public networks.
 
 1. On Windows x64, open **Settings → Runtimes → PHP versions → Legacy PHP**. Choose **Install** beside 7.4.33, 7.3.33, 7.2.34, 7.1.33, 7.0.33 or 5.6.40. PHP 5.6 requires the [Visual C++ 2012 Update 4 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist) for x64. On macOS or Linux, supply matching PHP CLI and PHP-FPM executables yourself.
-2. Choose **Add project → Existing folder** for a local copy of the site. The Joomla template creates a new Joomla 6 site and needs PHP 8.3 or later.
-3. In **Projects**, select the site's PHP label, choose the installed build and save. This leaves your workspace default and other sites unchanged. Check the database settings in `configuration.php` before starting the site.
+2. For a fresh installation, choose **Add project → Joomla → 3.10.12 · Legacy**. If your default PHP is too new, choose **Use PHP 7.4.33** to switch just this project. Continue to set up the Super User.
+3. For a local copy, choose **Add project → Existing folder**, select the site's root and pick PHP 7.4.33. Check the database settings in `configuration.php` before starting the site.
+
+[![LiteAMP offers to switch this Joomla 3 site from PHP 8.4 to PHP 7.4.33](screenshots/joomla-php.png)](screenshots/joomla-php.png)
 
 Some older builds have limits. PHP before 7.4.4 may fail to connect to MySQL accounts using [modern password authentication](https://www.php.net/manual/en/mysqli.requirements.php). LiteAMP's managed [Composer](https://getcomposer.org/download/) needs PHP 7.2.5 or later. For [Xdebug 3](https://xdebug.org/docs/compat), use a compatible module with PHP 7.2 or later.
 
 ## Create a project from a template
 
-| Template | Requirements | Result |
-| --- | --- | --- |
-| PHP starter | Apache and PHP | An editable `index.php`. No download or database required. |
-| [WordPress 7.2](https://wordpress.org/download/releases/) | Apache, PHP 7.4+ with MySQLi and JSON, MySQL | A separate database and an administrator at `/wp-admin/` |
-| [Joomla 6.2.2](https://downloads.joomla.org/cms/joomla6) | Apache, PHP 8.3+ with MySQLi, XML, SimpleXML, mbstring and zlib, MySQL | A separate database and a Super User at `/administrator/` |
+Open **Add project → WordPress** or **Add project → Joomla**. The wizard shows a local list immediately. If the last successful check for that CMS was at least 24 hours ago, or this is your first visit, LiteAMP checks the publisher in the background. Choose **Refresh** to check sooner. This happens only in the wizard, so it adds no network requests at startup.
 
-1. Choose **Add project** and a template. Enter a name and select an existing parent folder. LiteAMP creates a new folder and refuses to overwrite an existing one.
+LiteAMP selects the newest listed version by default. Once you start editing, a background check keeps your selection in place. Pick a compatible **PHP version** for the project. LiteAMP suggests an installed build when it finds a mismatch and checks custom PHP paths before downloading the site.
+
+| Template | Stable releases shown | PHP for the LiteAMP installer |
+| --- | --- | --- |
+| [WordPress](https://wordpress.org/download/releases/) | Newest patch in each minor series of the current major, plus the newest release of the previous major | 7.4.4 or the release's minimum, whichever is higher |
+| [Joomla 6](https://downloads.joomla.org/cms/joomla6) | Newest patch in each 6.x minor series | 8.3 or later |
+| [Joomla 5](https://downloads.joomla.org/cms/joomla5) | Newest 5.x release | 8.1 or later |
+| [Joomla 3](https://downloads.joomla.org/cms/joomla3/3-10-12) | 3.10.12 · Legacy | [7.4.4 through 7.4.x](#legacy-php-for-joomla-3) |
+
+All sites need Apache and PHP. For a CMS, install MySQL and enable MySQLi and JSON. Joomla also needs XML, SimpleXML, mbstring and zlib. **PHP starter** creates an editable `index.php` without a database or download.
+
+1. Choose **Add project**, a template and your versions. Enter a name and select an existing parent folder. LiteAMP creates a new folder and refuses to overwrite an existing one.
 2. Review **Domain, ports & HTTPS**. Mail capture is enabled by default for new templates.
 3. For WordPress or Joomla, choose **Continue** and enter an administrator username, email and unique password. Save the password before continuing. LiteAMP remembers the username and cannot recover the password.
 4. Choose **Create site** or **Create project**. Other sites stay online during installation.
-5. Choose **Finish setup** if prompted for domain mapping or HTTPS trust. Use **Open site** or **Open admin** to continue.
+5. Choose **Finish setup** if prompted for domain mapping or HTTPS trust. **Open admin** takes you to `/wp-admin/` for WordPress or `/administrator/` for Joomla.
 
-The first CMS install needs internet access and the system curl executable. LiteAMP verifies the download size and SHA-256, including when reusing a file in `cache/templates`. LiteAMP releases update the available templates. Back up existing sites and use the CMS dashboard to update them.
+**If a check fails**, the wizard keeps the last successful list or uses the built-in versions. Choose **Retry** when you're back online. LiteAMP downloads only the version you install. A previously verified archive in `cache/templates` can be reused offline. The first install of a version requires internet access and the system curl executable.
+
+LiteAMP reads the [WordPress update API](https://api.wordpress.org/core/version-check/1.7/) and [Joomla's GitHub releases](https://github.com/joomla/joomla-cms/releases). It checks archive sizes and SHA-256 checksums for Joomla and built-in templates. For newly listed WordPress ZIPs it checks the [publisher's SHA-1 checksum](https://wordpress.org/download/releases/) over HTTPS and records a SHA-256 checksum for future cache checks.
+
+Refreshing the list leaves existing sites unchanged. To update an existing site, back it up and use its CMS dashboard.
 
 Keep `wp-config.php` and `configuration.php` private. They contain the local database password. LiteAMP adds the relevant file to the project's `.gitignore`. If you change the MySQL port, update that file too.
 
@@ -130,6 +155,34 @@ LiteAMP serves HTTP and HTTPS together when HTTPS is enabled. The dashboard pref
 Many browsers resolve [`.localhost` names](https://www.rfc-editor.org/rfc/rfc6761.html#section-6.3) directly. Some command-line clients need an explicit mapping, for example `curl --resolve shop.localhost:8080:127.0.0.1 http://shop.localhost:8080/`.
 
 For a [`.test` name](https://www.rfc-editor.org/rfc/rfc6761.html#section-6.2), review the hosts-file entry before approving the OS prompt. The helper manages its own tagged line, which affects all users. Choose **Remove mapping** before renaming the domain or removing the project.
+
+### Virtual hosts and wildcard subdomains
+
+For separate codebases, give each project a unique domain and choose **Use 80 / 443**. For several addresses that should serve the same code, edit one project.
+
+1. Open **Project settings → Domain, ports & HTTPS → Aliases & wildcard**. Select **Add alias** to add up to eight extra `.localhost` names, such as `shop.localhost`. All use the same document root, PHP build and ports.
+2. To test subdomains, set a primary name such as `harbor.localhost` and enable **Wildcard subdomains**. This covers `store.harbor.localhost` and `team.harbor.localhost`. It covers one level under the primary name only. A `.test` primary can have explicit `.localhost` aliases, but the hosts file cannot map a wildcard.
+3. Save and start the project. **Stop & save** stops only that project. With HTTPS enabled, its next start generates a certificate for the primary name, aliases and wildcard using the same [local authority](#one-time-https-trust).
+4. Under **Projects**, expand the extra addresses below the site. Enter a subdomain label such as `store` to try a tenant. Copy the resulting URL or click it while the site is running.
+
+LiteAMP reserves names across projects even when a project is stopped. If a CMS redirects an alias to the primary URL, check its canonical URL and allowed host settings.
+
+[Edit aliases](screenshots/aliases.png) · [Try a subdomain](screenshots/subdomains.png)
+
+### URL rewrites
+
+Choose **Project settings → Domain, ports & HTTPS → URL rewrites**. The same options are available when adding a site from a template.
+
+| Mode | Behavior |
+| --- | --- |
+| Workspace default | Follow the front-controller switch in **Settings → Apache**. With it enabled, missing paths go to `index.php` if present. |
+| Route to index.php | Send missing paths to the document root's `index.php` even if the workspace switch is off. This file must exist when starting the site. |
+| Existing files only | Serve files and directory indexes directly. Missing paths return 404. |
+| Use .htaccess | Let the site's own Apache rules handle requests. There is no automatic fallback. |
+
+**Use .htaccess only with trusted code.** This mode enables symbolic links and loads `mod_rewrite` and `mod_headers`. LiteAMP limits [Apache overrides](https://httpd.apache.org/docs/2.4/mod/core.html#allowoverridelist) to rewrite, header, redirect, error page, directory index and selected Options directives. It never creates or overwrites your rules. For a Joomla site, check that the intended rules are in `.htaccess` before turning on URL rewriting in Joomla. For WordPress, check the site's permalink rules.
+
+[Preview the rewrite options](screenshots/rewrites.png)
 
 ### One-time HTTPS trust
 
@@ -221,7 +274,7 @@ Turn off **Step debugging** and apply to unload Xdebug for that build. The downl
 
 ## Update LiteAMP
 
-**Beta 1 users** need to [install Beta 2](#install-liteamp) manually when it is published. Beta 1 has no app updater.
+Open **About LiteAMP**. If your build has no **Check for updates** button, [install the latest version manually](#install-liteamp).
 
 LiteAMP checks GitHub once a day by default. A badge beside **About LiteAMP** indicates an available update. To check on demand, open **About LiteAMP → Check for updates**. You can turn off **Check GitHub daily for LiteAMP updates** there. Beta builds receive newer beta and stable releases. Stable builds receive stable releases only. Drafts and unpublished tags stay hidden.
 
@@ -269,7 +322,8 @@ On macOS, LiteAMP checks Homebrew metadata. On Debian and Ubuntu it reads local 
 | Composer fails verification | Use **Install Composer** to download a verified copy again. Use the workspace update button for new versions so LiteAMP can verify them. |
 | Automatic startup failed | Read the dashboard message and **Logs**. Resolve the missing runtime or port conflict, then choose **Start project**. |
 | The browser opens another site | Check the selected project and its exact URL. Review the domain mapping and both web ports. |
-| A framework returns 404 | Select the correct public folder and check the Apache front-controller setting. Rules in `.htaccess` do not run. |
+| A framework returns 404 | Select the correct public folder and check the site's [URL rewrites](#url-rewrites). Choose **Route to index.php** for a front controller or **Use .htaccess** for trusted Apache rules. |
+| A site returns 500 after enabling .htaccess | Read the Apache error log for unsupported directives or syntax errors. Switch to **Workspace default** to ignore the file while troubleshooting. |
 | Uploads fail | Check both the per-file and POST limits. Save the runtime settings and restart. |
 | Database connections fail | Start the engine, unlock the credential store and compare host, port and database with **Connection**. Check the CLI tools belong to the same runtime as the server. |
 | No messages arrive | Check that the web server and mail tester are running. Compare your app's SMTP settings with **Mail → Copy .env**, then restart any workers using stale settings. |
@@ -306,12 +360,15 @@ Set absolute executable paths in `LITEAMP_HTTPD`, `LITEAMP_PHP`, `LITEAMP_MYSQLD
 | Project startup, PHP through PDO, persistence, port cleanup and credential removal | `cargo test -p liteamp-engine php_persists_data -- --ignored` uses temporary projects and an unlocked OS credential store. |
 | HTTPS, hostname rejection, captured PHP mail and cleanup on Windows | `cargo test -p liteamp-engine custom_https_site_delivers -- --ignored --nocapture` uses a temporary CA trusted only by the test client. |
 | Two live sites, PHP switching and rollback, separate MySQL and mail ports on Windows | Set `LITEAMP_PHP_ALT` to a second thread-safe PHP build with a different version. With ports 80 and 443 available, run `cargo test -p liteamp-engine two_sites_share -- --ignored --nocapture`. |
+| Virtual hosts, wildcard HTTPS certificates and host rejection | Run `cargo test -p liteamp-engine real_https_stack -- --ignored` for high ports. Set `LITEAMP_TEST_STANDARD_PORTS=1` to test on free ports 80 and 443. |
+| Per-project Apache routing | Run `cargo test -p liteamp-engine live_project_rewrites -- --ignored` with Apache, PHP and the rewrite and headers modules. Optionally set `LITEAMP_JOOMLA_HTACCESS` to a trusted Joomla 6 `htaccess.txt` file to test article and API routes. |
 | Extension isolation and a real Xdebug session on three Windows sites | Set `LITEAMP_PHP_ALT` to a second supported PHP 8.2–8.5 x64 thread-safe build. Run `cargo test -p liteamp-engine real_extension_profiles -- --ignored --nocapture`. The test downloads Xdebug, uses a temporary MySQL database and simulates an IDE on loopback. |
 | Enable and disable modules in PHP-FPM | With `calendar.so` and `xdebug.so` available to the selected CLI, run `cargo test -p liteamp-engine real_fpm_extension_profile -- --ignored --nocapture`. |
 | Legacy PHP on Windows | Set `LITEAMP_PHP` to a thread-safe PHP 5.6 or 7.x build. Run `cargo test -p liteamp-engine legacy_php_serves_default_and_custom_extensions -- --ignored` with Apache. |
 | Service recovery during updates | Run `cargo test -p liteamp-engine failed_app_update_restores_only_active_services -- --ignored`. This test uses a real web server and simulates an installer error. |
 | Composer installation, update and project commands | Set `LITEAMP_PHP` and run `cargo test -p liteamp-engine composer -- --include-ignored --test-threads=1`. Windows also requires a different `LITEAMP_PHP_ALT` build with SOAP available. These tests use temporary projects and fetch signed Composer releases and, on Windows, the `psr/log` package. |
-| Template creation and restart | `cargo test -p liteamp-engine manager::templates:: -- --include-ignored --test-threads=2`. Set `LITEAMP_TEMPLATE_ARCHIVES` to a folder containing `wordpress.zip` and `joomla.zip` to reuse verified downloads. |
+| Live CMS release checks | Run `cargo test -p liteamp-engine manager::templates:: -- --ignored --skip roundtrip --skip tests::real_ --nocapture` to check both feeds, download the latest WordPress archive and verify its offline reuse in a temporary workspace. |
+| Template creation and restart | With PHP 8.3 or newer, run `cargo test -p liteamp-engine manager::templates::tests::real_ -- --ignored --test-threads=2` for the PHP starter, WordPress and Joomla 5/6. Set `LITEAMP_PHP` to PHP 7.4.33 and run `cargo test -p liteamp-engine joomla3_roundtrip -- --ignored` for Joomla 3. To reuse downloads, set `LITEAMP_TEMPLATE_ARCHIVES` to a folder containing the [built-in archives](../crates/engine/src/manager/templates/catalog.rs) named `wordpress-7.2.zip`, `joomla-3.10.12.zip` and so on. |
 | Windows Apache update, cancellation and activation | `cargo test -p liteamp-engine packages::tests::live_apache_update -- --ignored` downloads a real vendor archive. |
 | MySQL archive signature on Windows | Set `LITEAMP_MYSQL_ZIP` to the archive path, place its `.zip.asc` signature beside it and run `cargo test -p liteamp-engine mysql_verify::`. |
 

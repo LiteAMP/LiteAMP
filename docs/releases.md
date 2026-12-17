@@ -18,7 +18,7 @@ Use GNU Make, Node.js 24, Git, stable Rust and the [desktop prerequisites](user-
 | `make release:beta` | Increment the current beta counter or start testing the next patch at `beta.1`. |
 | `make release 1.0.0-beta.1` | Build an exact version. Rebuilding the current version is allowed. Downgrades are blocked. |
 
-During the beta, `make release` advances `1.0.0-beta.1` to `1.0.0-beta.2`. Minor and major bumps start a new beta series at `beta.1`. **Use the beta counter for the current test cycle.** Moving to a later series would put the planned `1.0.0` below the current version.
+During the beta, `make release` increments the beta counter. Minor and major bumps start a new beta series at `beta.1`. **Use the beta counter for the current test cycle.** Moving to a later series would put the planned `1.0.0` below the current version.
 
 Add `DRY_RUN=1` to any release shortcut to preview it without editing files, building or contacting GitHub. The following commands preview the next beta and then build the current version locally.
 
@@ -38,7 +38,7 @@ npm run release -- 1.0.0-beta.1
 npm run release:build
 ```
 
-The preview command shows the proposed version and tag. It does not write files or contact GitHub. The build uses the current version on disk and stages the native installer and its SHA-256 file under `release-output/<version>/<platform>/`. To change the local version for testing, use `npm run release:version -- 1.0.0-beta.2`. This edits the app manifests and lockfiles only. Review and commit those edits before pushing.
+The preview command shows the proposed version and tag. It does not write files or contact GitHub. The build uses the current version on disk and stages the native installer and its SHA-256 file under `release-output/<version>/<platform>/`. To change the local version for testing, use `npm run release:version -- <version>` with your chosen version. This edits the app manifests and lockfiles only. Review and commit those edits before pushing.
 
 | Build machine | Installer | Package checks |
 | --- | --- | --- |
@@ -56,7 +56,7 @@ For Debian, the beta version inside the package is `1.0.0~beta.1` so an upgrade 
 make release PUSH=1
 ```
 
-From `1.0.0-beta.1`, the command requests a draft of `1.0.0-beta.2`. To choose that version explicitly, use `make release 1.0.0-beta.2 PUSH=1` or `npm run release -- 1.0.0-beta.2 --push`. GitHub Actions uses the repository's built-in token. Keep personal tokens and signing material out of the repository.
+To choose a version explicitly, replace `<version>` in `make release <version> PUSH=1` or `npm run release -- <version> --push`. GitHub Actions uses the repository's built-in token. Keep personal tokens and signing material out of the repository.
 
 The helper requires main, a clean index and clean tracked files. It leaves untracked files alone. It checks for duplicate tags and newer remote commits, synchronizes npm, Tauri and Cargo versions, commits only the six version files if needed, and pushes main and the annotated tag together. It never force-pushes.
 
@@ -92,7 +92,7 @@ After beta acceptance, preview with `make release 1.0.0 STABLE=1 DRY_RUN=1`. The
 
 ## Recovery
 
-- **A tag exists but no draft started** — Check both the main and tag runs in [Actions](https://github.com/LiteAMP/LiteAMP/actions/workflows/release.yml) and look for an existing draft. For tags containing the recovery workflow, use `gh workflow run release.yml --ref v1.0.0-beta.2 -f create_draft=true` with the actual tag. The workflow checks the tag and its commit again before creating a draft. Never move a published tag.
+- **A tag exists but no draft started** — Check both the main and tag runs in [Actions](https://github.com/LiteAMP/LiteAMP/actions/workflows/release.yml) and look for an existing draft. For tags containing the recovery workflow, use `gh workflow run release.yml --ref <tag> -f create_draft=true` with the actual tag, including the leading `v`. The workflow checks the tag and its commit again before creating a draft. Never move a published tag.
 - **Local check or push fails** — Read the reported error and inspect `git status`, the latest commit and the local tag. A failed atomic push can leave a local commit and tag. Use the printed retry command after correcting the cause.
 - **A build fails** — Check the failed platform log. Retry transient errors from the original Actions run. For a source fix, use a new beta number.
 - **Draft already exists or upload is incomplete** — The workflow refuses to replace a draft or published release. Review the existing assets. For a partial draft, complete it from verified artifacts of the same run or start a new beta. Keep published tags unchanged.
