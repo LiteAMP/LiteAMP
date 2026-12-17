@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="public/assets/mark.svg" width="72" height="72" alt="">
+  <img src="public/assets/mark.svg" width="88" height="88" alt="LiteAMP logo">
 </p>
 
 <h1 align="center">LiteAMP</h1>

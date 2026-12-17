@@ -40,3 +40,9 @@ cargo test --workspace --locked -- --test-threads=1
 ```
 
 For release tooling changes, run `npm run release:check`. The [integration tests](docs/user-guide.md#optional-integration-tests) cover real servers and may use the OS credential store or download packages. Mention any checks you couldn't run.
+
+## Project artwork
+
+The [vector logo](public/assets/mark.svg) is the source for the desktop and tray icons. Use the [transparent PNG](src-tauri/icons/icon.png) when SVG isn't supported. The [square avatar](docs/brand/avatar.png) and [social preview](docs/brand/social-preview.png) are sized for GitHub.
+
+To regenerate desktop icons, run `npm run tauri -- icon public/assets/mark.svg --output .tools/icons` from the repository root. Copy only the matching PNG, ICO and ICNS files into `src-tauri/icons/`. Check the 16 and 32 pixel icons on light and dark backgrounds.
