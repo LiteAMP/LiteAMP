@@ -43,7 +43,7 @@ The preview command shows the proposed version and tag. It does not write files 
 | Build machine | Installer | Package checks |
 | --- | --- | --- |
 | Windows x64 | NSIS .exe | Versioned installer and checksum |
-| macOS on Apple silicon | .dmg | Disk image verification and checksum |
+| macOS on Apple silicon | .dmg and .app.tar.gz | Disk image verification, app bundle validation and both checksums |
 | Ubuntu 24.04 x64 | .deb | Architecture, version and checksum |
 
 For Debian, the beta version inside the package is `1.0.0~beta.1` so an upgrade to `1.0.0` sorts correctly. LiteAMP and the download name use standard semantic versioning.
@@ -66,13 +66,23 @@ If branch protections require a pull request, update the version with `npm run r
 
 1. To test packaging, choose **Actions → Release → Run workflow**, select a branch and leave **Create a draft** unchecked. The workflow retains the three package artifacts for 14 days.
 2. The [Release workflow](../.github/workflows/release.yml) checks both version tag pushes and main pushes. Either event can start packaging when the version tag points to that exact commit on main. Ordinary main pushes stop after the check. Runs for the same release commit are serialized so a second event can see the first draft and skip it. The [desktop matrix](../.github/workflows/desktop.yml) checks versions, formatting, the UI build, locked dependencies and offline Rust tests.
-3. The [release workflow](../.github/workflows/release.yml) checks the three package hashes, includes a combined `SHA256SUMS` and creates a [draft with generated release notes](https://cli.github.com/manual/gh_release_create). Beta tags get the **pre-release** flag and cannot become [Latest](https://docs.github.com/en/rest/releases/releases#create-a-release).
-4. Open the draft from the job summary or **Releases**. Check the tag, notes, prerelease checkbox, installers and checksums. Edit the notes to highlight changes and known issues. Only then select **Publish release**.
+3. The [release workflow](../.github/workflows/release.yml) checks four package hashes, signs the three in-app update packages and creates a [draft with generated release notes](https://cli.github.com/manual/gh_release_create). Beta tags get the **pre-release** flag and cannot become [Latest](https://docs.github.com/en/rest/releases/releases#create-a-release).
+4. Open the draft from the job summary or **Releases**. Check the tag, notes, prerelease checkbox and six uploaded files. Expect a Windows `.exe`, macOS `.dmg` and `.app.tar.gz`, Ubuntu `.deb`, `SHA256SUMS` and `latest.json`. Edit the notes to highlight changes and known issues. Only then select **Publish release**.
+
+## Signed in-app updates
+
+The first release with the updater requires a manual install for Beta 1 users. For subsequent releases the usual release command is enough. Publishing the draft makes the update discoverable. A push or a draft alone never prompts users.
+
+The draft step reads the repository Actions secret `LITEAMP_UPDATER_PRIVATE_KEY`. Keep a protected backup outside the checkout. The matching public key lives in [tauri.conf.json](../src-tauri/tauri.conf.json). A missing or mismatched key blocks the draft. Preserve the key across releases because installed copies only trust the key they shipped with. Local package builds and packaging-only test runs need no signing secret.
+
+[The signing script](../scripts/updater.mjs) uses the locked Tauri CLI and signs the final Windows installer, macOS app archive and Debian package with the release version. The manifest `latest.json` contains the download URLs and signatures for each platform. The macOS disk image is for manual installs. [Updater signatures](https://v2.tauri.app/plugin/updater/) are separate from operating system publisher certificates and macOS notarization.
 
 ## Beta acceptance checks
 
 - Download the files to one folder. Run `sha256sum -c SHA256SUMS` on Linux or `shasum -a 256 -c SHA256SUMS` on macOS. For an individual Windows download, compare `Get-FileHash .\LiteAMP-1.0.0-beta.1-windows-x64-setup.exe` with the matching line.
 - Test first installation and an upgrade on clean, disposable systems. Confirm **About LiteAMP** matches the tag. Back up databases before upgrading.
+- To verify the three signed packages without installing, set `LITEAMP_STAGED_UPDATE` to the version directory containing `latest.json` and the `win32-x64`, `darwin-arm64` and `linux-x64` package folders. Run `cargo test -p liteamp verify_staged_update -- --ignored`.
+- Once a newer signed release is public, test **About LiteAMP → Check for updates** from an older updater-enabled build on each platform. Cancel once during download. Then install and check the reopened version, projects and startup preferences.
 - Start a PHP project, check HTTP and HTTPS, try both databases and send a test email. Test auto-start, close to tray, reopening and **Stop & Quit**. Verify the ports are free after shutdown.
 - The builds have no publisher certificates or macOS notarization. Checksums detect changed bytes. Test platform trust prompts and plan signing before broad distribution.
 

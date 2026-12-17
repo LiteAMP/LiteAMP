@@ -24,12 +24,16 @@
   <a href="#support-liteamp">Support LiteAMP</a>
 </p>
 
+**Beta 2 preview** · The screenshots show the current development build. [Beta 1](https://github.com/LiteAMP/LiteAMP/releases/tag/v1.0.0-beta.1) is the latest published release and runs one site at a time.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/overview-dark.png">
-  <img src="docs/screenshots/overview.png" alt="LiteAMP running a local WordPress store with Apache, PHP and MySQL. PostgreSQL is stopped and the mail tester has four messages." width="100%">
+  <img src="docs/screenshots/overview.png" alt="Two sites running in LiteAMP. Harbor Goods uses Apache, PHP 8.6 and MySQL, with four messages in its test inbox." width="100%">
 </picture>
 
-Run a WordPress shop with MySQL and a test inbox, switch to a PostgreSQL-backed API, or open a plain PHP page with no database. LiteAMP runs one project at a time and remembers its services, local address and settings. You can use your own code or start from a PHP, WordPress or Joomla template.
+Run a WordPress shop and a Joomla site [side by side](docs/user-guide.md#run-sites-side-by-side). Give each site its own PHP version, database and test inbox. Start from an existing folder or a PHP, WordPress or Joomla template.
+
+Working on an older extension? [Test Joomla 3 with PHP 7.4](docs/user-guide.md#legacy-php-for-joomla-3) while the rest of your projects stay on PHP 8. [Composer](docs/user-guide.md#use-composer) uses the PHP build you choose for each site. You can [manage extensions](docs/user-guide.md#manage-php-extensions) and [configure Xdebug](docs/user-guide.md#debug-with-xdebug) separately for each build.
 
 ## Download
 
@@ -41,7 +45,9 @@ Open [GitHub Releases](https://github.com/LiteAMP/LiteAMP/releases) and expand *
 | macOS on Apple silicon | `macos-arm64.dmg` | Install Apache and PHP with Homebrew. |
 | Ubuntu 24.04 x64 | `linux-amd64.deb` | Install Apache and PHP with APT. |
 
-> **Beta** · The full stack has been tested on Windows x64. We welcome hands-on testing on macOS and Ubuntu. Installers are unsigned and the macOS app is unnotarized. [Verify the checksum](docs/releases.md#beta-acceptance-checks) and back up existing databases before upgrading.
+**Already on Beta 1?** Install Beta 2 manually once it is published. After that, you can [update inside LiteAMP](docs/user-guide.md#update-liteamp) from **About LiteAMP**.
+
+> **Beta** · The full stack has been tested on Windows x64. We welcome hands-on testing on macOS and Ubuntu. Installers lack OS publisher signatures and the macOS app is unnotarized. [Verify the checksum](docs/releases.md#beta-acceptance-checks) and back up existing databases before upgrading.
 
 ## Run a site
 
@@ -55,7 +61,7 @@ Starting from scratch? Choose **PHP starter** to create an editable `index.php`.
 
 ## Gallery
 
-Select a screenshot to see it at full size. These examples use fictional projects and test email.
+Select a screenshot to open it at full size. These Beta 2 previews use sample projects, test email and simulated update information.
 
 <table>
   <tr>
@@ -65,16 +71,28 @@ Select a screenshot to see it at full size. These examples use fictional project
       Pick a project name and let LiteAMP suggest a folder and local URL.
     </td>
     <td width="50%" valign="top">
-      <a href="docs/screenshots/projects.png"><img src="docs/screenshots/projects.png" alt="Projects in dark mode, showing folders, local URLs and the services each project uses"></a>
-      <br><strong>Switch projects</strong><br>
-      Pin favorite sites and see which services each one starts.
+      <a href="docs/screenshots/projects.png"><img src="docs/screenshots/projects.png" alt="Two sites running on PHP 8.6 and 8.5, with individual controls and a filter for running projects"></a>
+      <br><strong>Run sites side by side</strong><br>
+      Start individual sites, filter running projects and choose PHP versions.
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
+      <a href="docs/screenshots/composer.png"><img src="docs/screenshots/composer.png" alt="Composer completing an install from the Harbor Goods lock file using PHP 8.6"></a>
+      <br><strong>Run Composer for a project</strong><br>
+      Install dependencies and read the command output in LiteAMP.
+    </td>
+    <td width="50%" valign="top">
       <a href="docs/screenshots/mail.png"><img src="docs/screenshots/mail.png" alt="A sample order confirmation in LiteAMP's local SMTP inbox"></a>
       <br><strong>Test email locally</strong><br>
       Inspect a password reset or an order confirmation in the test inbox.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/screenshots/legacy-php.png"><img src="docs/screenshots/legacy-php.png" alt="The Windows runtime catalog with PHP 7.4 through 7.0 and PHP 5.6 available alongside PHP 8"></a>
+      <br><strong>Test an older site</strong><br>
+      Install legacy PHP on Windows for a trusted local project and keep your workspace default.
     </td>
     <td width="50%" valign="top">
       <a href="docs/screenshots/php.png"><img src="docs/screenshots/php.png" alt="PHP settings for debug mode, OPcache, memory and file uploads in dark mode"></a>
@@ -82,18 +100,36 @@ Select a screenshot to see it at full size. These examples use fictional project
       Turn on debugging or raise the upload limit for a large import.
     </td>
   </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/screenshots/extensions.png"><img src="docs/screenshots/extensions.png" alt="PHP 8.6 extension switches and a notice that applying changes will restart Harbor Goods"></a>
+      <br><strong>Choose extensions by PHP version</strong><br>
+      Search installed modules and see which sites a change affects.
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/screenshots/xdebug.png"><img src="docs/screenshots/xdebug.png" alt="Trigger-based debugging on PHP 8.5 with a listener detected on port 9003"></a>
+      <br><strong>Debug a request</strong><br>
+      Check the local IDE connection before trying a breakpoint.
+    </td>
+  </tr>
 </table>
 
-[Light dashboard](docs/screenshots/overview.png) · [Dark dashboard](docs/screenshots/overview-dark.png)
+[Light dashboard](docs/screenshots/overview.png) · [Dark dashboard](docs/screenshots/overview-dark.png) · [In-app update check](docs/screenshots/app-updates.png)
 
 ## Everyday tasks
 
 | I want to… | Where to go |
 | --- | --- |
+| Test two sites on different PHP versions | On Windows, add builds in **Settings → Runtimes → PHP versions**. In **Projects**, click the PHP label for each site and choose a version. [How to run several sites](docs/user-guide.md#run-sites-side-by-side) |
+| Run an existing Joomla 3.10 site | Choose **Add project → Existing folder**. On Windows, try PHP 7.4.33 under **Legacy PHP**. [Legacy PHP setup and limitations](docs/user-guide.md#legacy-php-for-joomla-3) |
+| Run Composer with the project's PHP | Open **Composer**, install it once, choose the project and run `install` or a custom command. Apache can stay stopped. [Composer setup and updates](docs/user-guide.md#use-composer) |
+| Enable a PHP extension | Open **Settings → PHP → Extensions**, choose a build and search for the module. LiteAMP shows which sites will restart before you apply. [Manage extensions](docs/user-guide.md#manage-php-extensions) |
+| Pause at a breakpoint | Open **Settings → PHP → Xdebug**, start listening in your IDE and add `?XDEBUG_TRIGGER=1` to your local URL. [Set up step debugging](docs/user-guide.md#debug-with-xdebug) |
 | Open `https://shop.localhost` | In **Project settings**, set the domain, enable HTTPS and choose **Use 80 / 443**. Follow [local certificate setup](docs/user-guide.md#one-time-https-trust). |
 | Connect a database | Enable MySQL or PostgreSQL, start the project and choose **Databases → Connection**. [Copy the connection details](docs/user-guide.md#connect-a-database) into your local configuration. |
 | Catch outgoing mail | Enable **Mail tester** and use **Mail → Copy .env**. The default SMTP address is `127.0.0.1:1025`. [Only mail routed to the tester is captured](docs/user-guide.md#mail-tester). |
 | Keep a site running after closing the window | Enable **Settings → General → Window behavior → Close to the system tray**. Use **Stop & Quit** from the tray menu when you're done. [Startup and tray options](docs/user-guide.md#startup-and-window-behavior) |
+| Check for a new LiteAMP version | From Beta 2 onward, choose **About LiteAMP → Check for updates**. You can also turn off daily checks there. [How app updates work](docs/user-guide.md#update-liteamp) |
 | Find a setting or fix a busy port | Press **Ctrl+K** or **⌘K** to search. Check **Logs** or the [troubleshooting guide](docs/user-guide.md#troubleshooting) if a service won't start. |
 
 ## Run from source
