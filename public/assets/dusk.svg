@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" preserveAspectRatio="xMidYMid slice">
+ <defs>
+  <linearGradient id="sky" x2=".1" y2="1">
+   <stop stop-color="#7e83e5"/><stop offset=".28" stop-color="#beb0f7"/><stop offset=".55" stop-color="#f6c8de"/><stop offset=".82" stop-color="#fcc6b0"/>
+  </linearGradient>
+  <radialGradient id="light">
+   <stop stop-color="#ffedb4"/><stop offset=".36" stop-color="#ffcfaf" stop-opacity=".81"/><stop offset="1" stop-color="#fdaacc" stop-opacity="0"/>
+  </radialGradient>
+  <linearGradient id="sun" x2="0" y2="1">
+   <stop stop-color="#fff9dd"/><stop offset="1" stop-color="#ffe5a9"/>
+  </linearGradient>
+  <linearGradient id="haze" x2="0" y2="1">
+   <stop stop-color="#bd91de"/><stop offset="1" stop-color="#ffcab8"/>
+  </linearGradient>
+  <linearGradient id="far" x2=".05" y2="1">
+   <stop stop-color="#8878d9"/><stop offset=".65" stop-color="#c89ee5"/><stop offset="1" stop-color="#ffccb6"/>
+  </linearGradient>
+  <linearGradient id="west" x1=".1" y1=".4" x2=".8" y2=".7">
+   <stop stop-color="#655abc"/><stop offset="1" stop-color="#cb9ddb"/>
+  </linearGradient>
+  <linearGradient id="east" x1=".75" y1=".25" x2=".25" y2=".9">
+   <stop stop-color="#49449d"/><stop offset=".6" stop-color="#7565c5"/><stop offset="1" stop-color="#b888d0"/>
+  </linearGradient>
+  <linearGradient id="lake" x2=".02" y2="1">
+   <stop stop-color="#ffccb7"/><stop offset=".43" stop-color="#b396e4"/><stop offset="1" stop-color="#655ab9"/>
+  </linearGradient>
+  <linearGradient id="near" x2=".07" y2="1">
+   <stop stop-color="#484797"/><stop offset="1" stop-color="#7661bb"/>
+  </linearGradient>
+  <linearGradient id="front" x2=".7" y2=".9">
+   <stop stop-color="#363384"/><stop offset="1" stop-color="#201c55"/>
+  </linearGradient>
+  <g id="tree" fill="currentColor">
+   <path d="M0 0l-3 14 1-1-4 13 2-2-5 13 4-2-6 16 5-3-7 17 5-3-7 16 14-2v10h3V76l13 2-7-17 5 3-8-17 6 3-7-16 5 2-6-13 3 2-5-12 2 1Z"/>
+  </g>
+  <g id="copse">
+   <use href="#tree" transform="translate(0 36) scale(.62)"/><use href="#tree" x="13" y="9"/>
+   <use href="#tree" transform="translate(24 34) scale(.67)"/><use href="#tree" x="39"/>
+   <use href="#tree" transform="translate(54 21) scale(.8)"/><use href="#tree" transform="translate(67 46) scale(.55)"/>
+   <use href="#tree" transform="translate(83 23) scale(.78)"/>
+  </g>
+  <g id="grove">
+   <use href="#copse"/><use href="#copse" transform="translate(86 20) scale(.78)"/>
+   <use href="#copse" transform="translate(157 9) scale(.94)"/><use href="#copse" transform="translate(249 36) scale(.66)"/>
+   <use href="#copse" transform="translate(314 21) scale(.85)"/>
+  </g>
+ </defs>
+ <path fill="url(#sky)" d="M0 0h1600v1000H0z"/>
+ <ellipse cx="554" cy="483" rx="846" ry="472" fill="url(#light)"/>
+ <g fill="#fff3e5" opacity=".44">
+  <path d="M-30 265Q97 251 262 258L477 270 90 265Z"/>
+  <path d="M676 292Q890 257 1094 278L1226 284 878 281Z"/>
+  <path d="M826 297L1102 290 983 298Z"/>
+  <path d="M-90 337Q103 310 228 327L394 337 106 332Z"/>
+ </g>
+ <circle cx="532" cy="413" r="80" fill="url(#sun)"/>
+ <path fill="url(#haze)" d="M0 483 119 454 246 471 315 445 396 454 488 487 604 468 679 436 718 438 781 418 842 437 990 437 1165 421 1355 410 1600 353V700H0Z"/>
+ <path fill="url(#far)" d="M0 349 119 379 176 402 223 406 298 451 365 466 446 511 581 534 698 510 762 490 838 453 882 444 983 379 1022 385 1113 328 1158 350 1210 358 1424 471 1600 457V681H0Z"/>
+ <path fill="url(#west)" d="M0 395 87 430 133 432 170 447 277 515 383 537 411 549 479 553 602 577 672 612 813 629 0 688Z"/>
+ <path fill="url(#east)" d="M1600 251 1476 333 1426 352 1371 396 1308 418 1241 461 1158 482 1103 476 1023 513 933 517 846 547 774 585 581 619 407 641 1600 721Z"/>
+ <path fill="url(#lake)" d="M0 632H1600V1000H0Z"/>
+ <g fill="#ffedd0" opacity=".58">
+  <path d="m436 635 166 2-66 5Z M468 648h161l-94 3Z M439 657h154l-72 5Z M503 674h78l-27 3Z M461 689l147 2-102 2Z M403 698h130l-48 3Z M519 706h103l-95 3Z M527 719h60l-50 2Z M438 742h166l-109 4Z"/>
+ </g>
+ <path fill="url(#near)" d="M0 464Q78 492 118 513L225 547 320 595 413 609 454 627 525 637 294 640 344 656 416 679 465 685 0 696Z"/>
+ <path fill="#6e5cb8" d="M1600 481 1321 551 1136 563 956 604 850 630 667 649 724 663 602 674 893 687 1411 701 1600 765Z"/>
+ <g color="#4e459c">
+  <use href="#grove" transform="translate(794 687) skewY(-9) scale(.43)"/>
+  <use href="#grove" transform="translate(957 655) skewY(-7) scale(.52)"/>
+  <use href="#grove" transform="translate(1150 593) skewY(-10) scale(.95)"/>
+  <path fill="currentColor" d="M1600 533 1308 614 1146 647 1053 683 914 694 784 716 703 711 533 740 1600 765Z"/>
+ </g>
+ <path fill="#443787" d="M0 579 152 632 220 658 248 678 316 691 441 724 519 752 0 779Z"/>
+ <g color="#443787">
+  <use href="#grove" transform="translate(0 532) skewY(19) scale(.79)"/>
+  <use href="#grove" transform="translate(227 644) skewY(13) scale(.55)"/>
+ </g>
+ <path fill="#473990" d="M1600 592 1225 677 1062 726 895 773 804 777 687 803 585 833 1600 845Z"/>
+ <path fill="url(#front)" d="M0 661Q233 754 322 797L436 838 568 858 792 951 1014 1000H0Z"/>
+ <g color="#2f286e">
+  <path fill="currentColor" d="M0 649 235 748 323 795 430 837 570 855 841 960 930 1000H0Z"/>
+  <use href="#grove" transform="translate(-77 547) skewY(23) scale(1.61)"/>
+  <use href="#grove" transform="translate(231 704) skewY(20) scale(1.06)"/>
+  <use href="#grove" transform="translate(505 819) skewY(21) scale(.76)"/>
+ </g>
+ <g color="#242056">
+  <path fill="currentColor" d="M0 863 348 958 511 1000H0Z"/>
+  <path fill="currentColor" d="M1600 615 1371 726 1086 774 920 844 703 903 530 936 297 1000H1600Z"/>
+  <use href="#grove" transform="translate(539 885) skewY(-12) scale(.67)"/>
+  <use href="#grove" transform="translate(779 806) skewY(-18) scale(1.13)"/>
+  <use href="#grove" transform="translate(1134 625) skewY(-15) scale(2.15)"/>
+  <use href="#grove" transform="translate(-140 695) skewY(16) scale(2.7)"/>
+ </g>
+ <g fill="#6460a7">
+  <path d="M330 341q11-1 17 5 5-7 17-8-12 5-17 13-5-7-17-10Zm45-18q7-3 13 2 4-6 12-7-10 4-12 11-6-5-13-6Zm35 30q7-2 12 2 5-5 13-4-9 2-13 8-4-5-12-6Z"/>
+ </g>
+</svg>

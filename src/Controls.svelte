@@ -1,0 +1,337 @@
+<script lang="ts">
+  import type { Snapshot, Project, Service, ServiceId } from './api'
+  import {
+    serviceNames,
+    serviceStatus,
+    projectStatus,
+    siteUrl,
+    adminUrl,
+    missingRuntimes,
+    type Action,
+    type Progress,
+  } from './workspace'
+  import Icon from './Icon.svelte'
+  import Badge from './Badge.svelte'
+
+  let {
+    snapshot,
+    project,
+    tray,
+    pending,
+    edit,
+    switchProject,
+    openSite,
+    openAdmin,
+    copyUrl,
+    terminal,
+    details,
+    toggle,
+    run,
+    setup,
+    setupWeb,
+    recheck,
+  }: {
+    snapshot: Snapshot
+    project: Project
+    tray: boolean
+    pending: Progress | null
+    edit: () => void
+    switchProject: () => void
+    openSite: () => void
+    openAdmin: () => void
+    copyUrl: () => void
+    terminal: () => void
+    setup: () => void
+    setupWeb: () => void
+    recheck: () => Promise<void>
+    details: (id: ServiceId) => void
+    toggle: (service: Service) => void
+    run: (action: Action, service?: ServiceId, open?: boolean, port?: number) => void
+  } = $props()
+
+  const ready = $derived(snapshot.services.some((s) => s.id === 'apache' && s.running))
+  const count = $derived(snapshot.services.filter((s) => s.running).length)
+  const disabled = $derived(pending !== null)
+  const alternative = $derived(snapshot.alternative ?? undefined)
+  const missing = $derived(missingRuntimes(project, snapshot))
+  const url = $derived(siteUrl(project))
+  const admin = $derived(adminUrl(project))
+</script>
+
+{#snippet projectControls()}
+  <div class={tray ? 'between' : 'hero-name'}>
+    <button
+      class="project-switch"
+      onclick={switchProject}
+      title={project.name}
+      aria-label="Switch project, currently {project.name}"
+      {disabled}
+    >
+      <span class="ell">{project.name}</span>
+      <Icon name="chevron-down" size={tray ? 'sm' : 'lg'} />
+    </button>
+    <Badge {...projectStatus(project, snapshot, pending)} />
+  </div>
+  <div class="url row">
+    <Icon name={project.https ? 'lock-keyhole' : 'globe'} size="sm" />
+    <span class="ell" title={url}>{url}</span>
+    <button class="icon-btn" title="Copy local URL" aria-label="Copy local URL" onclick={copyUrl}>
+      <Icon name="copy" size="sm" />
+    </button>
+  </div>
+  {#if alternative && tray}
+    <div class="tray-warning">Another app is using port {project.port}.</div>
+  {/if}
+  {#if tray && (snapshot.httpsIssue || snapshot.webSetup)}
+    <div class="tray-warning break">{snapshot.httpsIssue || snapshot.webSetup}</div>
+  {/if}
+  {#if missing.length && !ready}
+    <p class="setup-hint" class:tray>
+      To start this project, set up {new Intl.ListFormat('en').format(missing)}.
+    </p>
+  {/if}
+  <div class={tray ? 'tray-actions' : 'buttonbar'}>
+    {#if snapshot.httpsIssue && !ready}
+      <button class="btn primary" onclick={tray ? setupWeb : edit} {disabled}>
+        <Icon name="settings-2" size="sm" />{tray ? 'View settings' : 'Edit ports'}
+      </button>
+    {:else if snapshot.webSetup && (ready || !missing.length)}
+      <button class="btn primary" onclick={setupWeb} {disabled}>
+        <Icon name="shield-check" size="sm" />Finish setup
+      </button>
+    {:else if ready}
+      <button class="btn primary" onclick={openSite} {disabled}
+        ><Icon name="app-window" size="sm" />Open site</button
+      >
+    {:else if missing.length}
+      <button class="btn primary" onclick={setup}><Icon name="package" size="sm" />Set up runtimes</button>
+    {:else if alternative}
+      <button class="btn primary" onclick={() => run('start', undefined, true, alternative)} {disabled}>
+        <Icon name="play" size="sm" />Use {alternative} &amp; start
+      </button>
+    {:else}
+      <button class="btn primary" onclick={() => run('start', undefined, true)} {disabled}>
+        <Icon name="play" size="sm" />Start &amp; open
+      </button>
+    {/if}
+    {#if !tray && admin && ready && !snapshot.webSetup}
+      <button class="btn" onclick={openAdmin} {disabled} title={admin} aria-label="Open admin">
+        <Icon name="shield-check" size="sm" />Admin
+      </button>
+      <button class="btn sq" onclick={terminal} title="Terminal" aria-label="Terminal"
+        ><Icon name="terminal" size="sm" /></button
+      >
+    {:else}
+      <button class="btn" onclick={terminal}><Icon name="terminal" size="sm" />Terminal</button>
+    {/if}
+    {#if !tray}
+      <button
+        class="btn sq"
+        title="Project settings"
+        aria-label="Project settings"
+        onclick={edit}
+        {disabled}
+      >
+        <Icon name="settings-2" size="sm" />
+      </button>
+    {/if}
+  </div>
+{/snippet}
+
+{#snippet groupActions()}
+  {#if count}
+    <button class="btn" onclick={() => run('restart')} {disabled}>
+      <Icon name="rotate-cw" size="sm" />Restart all
+    </button>
+    <button class="btn" onclick={() => run('stop')} {disabled}
+      ><Icon name="square" size="sm" />Stop all</button
+    >
+  {:else if !missing.length && !snapshot.httpsIssue}
+    <button class="btn" onclick={() => run('start', undefined, false, alternative)} {disabled}>
+      <Icon name="play" size="sm" />
+      {alternative
+        ? 'Start on ' + alternative
+        : project.mysql && project.postgresql
+          ? 'Start all'
+          : 'Start project'}
+    </button>
+  {/if}
+{/snippet}
+
+{#snippet serviceLogo(id: ServiceId)}
+  <span class="service-logo {id}"><img src="/assets/{id}.svg" alt="" /></span>
+{/snippet}
+
+{#snippet serviceSwitch(service: Service)}
+  {#if !service.running && service.missing}
+    <button class="runtime-link" onclick={setup} aria-label="Set up {serviceNames[service.id]}"
+      >Set up</button
+    >
+  {:else}
+    <button
+      class="toggle"
+      role="switch"
+      aria-checked={service.running}
+      aria-label="{serviceNames[service.id]} service"
+      title="{service.running ? 'Stop' : 'Start'} {serviceNames[service.id]}"
+      onclick={() => toggle(service)}
+      {disabled}
+    ></button>
+  {/if}
+{/snippet}
+
+{#if tray}
+  <div class="tray-project">{@render projectControls()}</div>
+  <section class="tray-list" aria-label="Services">
+    <div class="between">
+      <h2>Services</h2>
+      <span class="meta">{count} of {snapshot.services.length} running</span>
+    </div>
+    {#each snapshot.services as service (service.id)}
+      {@const status = serviceStatus(service, snapshot, pending)}
+      <div class="tray-service">
+        <button
+          class="tray-detail"
+          onclick={() => details(service.id)}
+          {disabled}
+          aria-label="{serviceNames[service.id]} details, {status.label}"
+        >
+          {@render serviceLogo(service.id)}
+          <span>{serviceNames[service.id]}</span>
+          <span class="meta ell"
+            >{service.port ? ':' + service.port : service.version}{service.id === 'apache' && project.https
+              ? ' / ' + project.httpsPort
+              : ''}</span
+          >
+        </button>
+        <span class="service-state {status.tone ?? ''}">{status.label}</span>
+        {@render serviceSwitch(service)}
+      </div>
+    {/each}
+  </section>
+  <div class="tray-actions group-actions">{@render groupActions()}</div>
+{:else}
+  <section class="hero" aria-label="Current project">
+    <div class="hero-main">
+      <div class="overline">Current project</div>
+      {@render projectControls()}
+    </div>
+  </section>
+  {#if snapshot.httpsIssue || alternative}
+    <div class="alert" role="alert">
+      <Icon name="triangle-alert" size="lg" />
+      <div class="grow break">
+        <strong
+          >{alternative && snapshot.httpsIssue
+            ? 'Ports ' + project.port + ' and ' + project.httpsPort + ' are unavailable'
+            : 'Port ' + (alternative ? project.port : project.httpsPort) + ' is unavailable'}
+        </strong>
+        {#if project.port === 80 && project.https && project.httpsPort === 443}
+          <p>Stop the other web server and recheck, or choose 8080 / 8443 in project settings.</p>
+        {:else if snapshot.httpsIssue}
+          <p>{snapshot.httpsIssue}</p>
+        {:else}
+          <p>Use {alternative} to keep the other app running, or edit this project’s port.</p>
+        {/if}
+      </div>
+      <div class="row">
+        <button class="btn" onclick={() => recheck()} {disabled}>Recheck</button>
+        <button class="btn" onclick={edit} {disabled}>Edit ports</button>
+      </div>
+    </div>
+  {:else if snapshot.webSetup}
+    <div class="alert">
+      <Icon name="shield-check" size="lg" />
+      <div class="grow break">{snapshot.webSetup}</div>
+      <button class="btn" onclick={setupWeb} {disabled}>Review setup</button>
+    </div>
+  {/if}
+  <div class="section-title">
+    <div class="row">
+      <h2>Services</h2>
+      <span class="services-count">{count} of {snapshot.services.length} running</span>
+    </div>
+    <div class="row">{@render groupActions()}</div>
+  </div>
+  <section class="panel" aria-label="Project services">
+    <div class="service-grid table-head" aria-hidden="true">
+      <span>Service</span><span>Version</span><span>Port</span><span>Status</span><span class="end"
+        >Actions</span
+      >
+    </div>
+    {#each snapshot.services as service (service.id)}
+      {@const name = serviceNames[service.id]}
+      <div class="service-grid service-row">
+        <button class="service-ident" onclick={() => details(service.id)} {disabled}>
+          {@render serviceLogo(service.id)}
+          {name}
+        </button>
+        <span class="version ell" title={service.version}>{service.version || '—'}</span>
+        <span class="port" data-empty={!service.port}>
+          {#if service.id === 'apache' && project.https}
+            <span title="HTTP port {service.port}">{service.port}</span>
+            <span class="secure-port" title="HTTPS port {project.httpsPort}"
+              ><Icon name="lock-keyhole" size="sm" />{project.httpsPort}</span
+            >
+          {:else}
+            {service.port ?? '—'}
+          {/if}
+        </span>
+        <div title={service.issue ?? undefined} class="status-cell">
+          <Badge {...serviceStatus(service, snapshot, pending)} />
+        </div>
+        <div class="end row">
+          {@render serviceSwitch(service)}
+          {#if !service.missing}
+            <button
+              class="icon-btn restart"
+              onclick={() => run('restart', service.id)}
+              title="Restart {name}"
+              aria-label="Restart {name}"
+              disabled={disabled || !service.running}
+            >
+              <Icon name="rotate-cw" size="sm" />
+            </button>
+          {/if}
+          <button
+            class="icon-btn"
+            title="{name} details"
+            aria-label="{name} details"
+            onclick={() => details(service.id)}
+            {disabled}
+          >
+            <Icon name="ellipsis" size="sm" />
+          </button>
+        </div>
+      </div>
+    {/each}
+  </section>
+{/if}
+
+<style>
+  .hero-main .url {
+    max-width: 57%;
+  }
+  .url .ell {
+    user-select: text;
+  }
+  .secure-port {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    font-size: 0.78rem;
+    color: var(--muted);
+  }
+  .secure-port :global(.icon) {
+    width: 12px;
+    height: 12px;
+  }
+  @media (max-width: 700px) {
+    .hero-main .url {
+      max-width: 80%;
+    }
+    .secure-port {
+      display: inline-flex;
+    }
+  }
+</style>

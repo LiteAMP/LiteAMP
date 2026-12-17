@@ -1,0 +1,21 @@
+# Sites manages the interactive preview in its own Git checkout.
+/sites/
+/.tools/
+/.local/
+/target/
+/src-tauri/target/
+/src-tauri/gen/
+/node_modules/
+/dist/
+/release-output/
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.pfx
+*.p12
+*.key.pub
+*.mobileprovision
+*.log
+.DS_Store

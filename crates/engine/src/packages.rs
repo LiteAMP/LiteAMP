@@ -1,0 +1,801 @@
+//! Resolve publisher metadata on explicit request. Keep the catalog out of the
+//! workspace lock so a slow update check never delays Stop or Quit.
+use crate::{manager::known_version, Manager, ServiceId};
+use serde::Serialize;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+use ServiceId::*;
+
+#[derive(Clone, Copy, Serialize)]
+pub struct DownloadProgress {
+    pub id: ServiceId,
+    pub phase: &'static str,
+    pub received: u64,
+    pub total: u64,
+}
+type Observer<'a> = &'a dyn Fn(DownloadProgress) -> bool;
+
+#[derive(Clone, Debug)]
+pub struct Release {
+    pub id: ServiceId,
+    pub version: String,
+    pub url: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+#[derive(Serialize)]
+pub struct RuntimePackage {
+    pub id: ServiceId,
+    pub installed: Option<String>,
+    pub version: String,
+    pub size: u64,
+    pub status: &'static str,
+    pub note: String,
+    #[serde(rename = "checkError")]
+    pub check_error: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct Catalog(Vec<(Release, String)>, #[cfg(unix)] Vec<UnixPackage>);
+
+#[cfg(unix)]
+#[derive(Clone)]
+struct UnixPackage {
+    id: ServiceId,
+    installed: Option<String>,
+    version: String,
+    note: String,
+    error: Option<String>,
+}
+
+impl Default for Catalog {
+    fn default() -> Self {
+        let entries=[
+            (Apache,"2.4.72","https://www.apachelounge.com/download/VS18/binaries/httpd-2.4.72-261209-Win64-VS18.zip",14809387,"12940ba85884332b3cbf6c0e3b03dd74819087df6bc42032b4105b7d847c61a2"),
+            (Php,"8.6.0","https://downloads.php.net/~windows/releases/archives/php-8.6.0-Win32-vs18-x64.zip",39726247,"daf3639addc12197bfea7aff8797edc78939f5d8809e0cced49d899347c337b0"),
+            (Mysql,"26.10.0.1","https://cdn.mysql.com/Downloads/MySQL-26.10/mysql-26.10.0.1-winx64.zip",384547931,"8f313612e2efbb46643d7105595373daa77cb55179715cb6ac96382457c21291"),
+            (Postgresql,"19.0","https://get.enterprisedb.com/postgresql/postgresql-19.0-4-windows-x64-binaries.zip",68540492,"f46b3a4e94a932a3627e0ebc88935a13ed61cee9f6c476b6860635a76eb37e80")
+        ];
+        Self(
+            entries
+                .into_iter()
+                .map(|(id, v, url, size, hash)| {
+                    (
+                        Release {
+                            id,
+                            version: v.into(),
+                            url: url.into(),
+                            size,
+                            sha256: hash.into(),
+                        },
+                        String::new(),
+                    )
+                })
+                .collect(),
+            #[cfg(unix)]
+            ServiceId::ALL
+                .into_iter()
+                .map(|id| UnixPackage {
+                    id,
+                    installed: None,
+                    version: String::new(),
+                    note: crate::unix_updates::guidance(id),
+                    error: None,
+                })
+                .collect(),
+        )
+    }
+}
+
+fn curl(url: &str, limit: u64, seconds: u16) -> Result<std::process::Command, String> {
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        let root = std::env::var_os("SystemRoot").ok_or("Missing Windows system folder.")?;
+        let mut c = std::process::Command::new(Path::new(&root).join("System32/curl.exe"));
+        c.creation_flags(0x08000000);
+        c
+    };
+    #[cfg(unix)]
+    let mut cmd = std::process::Command::new("/usr/bin/curl");
+    cmd.args([
+        "--disable",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--location",
+        "--connect-timeout",
+        "10",
+        "--max-time",
+        &seconds.to_string(),
+        "--max-filesize",
+        &limit.to_string(),
+        "--url",
+        url,
+    ]);
+    Ok(cmd)
+}
+#[cfg(windows)]
+fn response(cmd: &mut std::process::Command) -> Result<String, String> {
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Unable to run Windows curl. {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "Download failed. {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    String::from_utf8(out.stdout).map_err(|_| "Invalid update metadata.".into())
+}
+#[cfg(windows)]
+pub(crate) fn fetch_text(url: &str) -> Result<String, String> {
+    response(&mut curl(url, 4 * 1024 * 1024, 25)?)
+}
+#[cfg(windows)]
+pub(crate) fn download_size(url: &str) -> Result<u64, String> {
+    response(curl(url, 1024 * 1024 * 1024, 25)?.arg("--head"))?
+        .lines()
+        .rev()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(key, _)| key.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, size)| size.trim().parse().ok())
+        .ok_or("Missing download size.".into())
+}
+
+const MANAGED: bool = cfg!(all(windows, target_arch = "x86_64"));
+fn parts(version: &str) -> Option<Vec<u32>> {
+    let v: Vec<_> = version
+        .split('.')
+        .map(|n| n.parse::<u32>().ok())
+        .collect::<Option<_>>()?;
+    (2..=4).contains(&v.len()).then_some(v)
+}
+
+impl Catalog {
+    pub fn refresh(&mut self) {
+        #[cfg(unix)]
+        std::thread::scope(|s| {
+            for item in &mut self.1 {
+                s.spawn(move || {
+                    item.installed = crate::unix_updates::installed(item.id);
+                    match crate::unix_updates::check(item.id) {
+                        Ok((version, note)) => {
+                            item.version = version;
+                            item.note = note;
+                            item.error = None;
+                        }
+                        Err(e) => item.error = Some(e),
+                    }
+                });
+            }
+        });
+        #[cfg(windows)]
+        if MANAGED {
+            std::thread::scope(|s| {
+                for (current, notice) in &mut self.0 {
+                    s.spawn(move || {
+                        *notice = match crate::releases::latest(current.id) {
+                            Ok(next) => current.accept(next).err().unwrap_or_default(),
+                            Err(e) => format!("Could not refresh this listing. {e}"),
+                        };
+                    });
+                }
+            });
+        }
+    }
+}
+
+impl Release {
+    // EDB revision numbers and Apache Lounge build dates can change even when
+    // the upstream product version is unchanged.
+    fn revision(&self, url: &str) -> Option<u32> {
+        let filename = url.rsplit('/').next()?;
+        let prefix = match self.id {
+            Apache => "httpd",
+            Postgresql => "postgresql",
+            _ => return None,
+        };
+        filename
+            .strip_prefix(&format!("{prefix}-{}-", self.version))?
+            .split('-')
+            .next()?
+            .parse()
+            .ok()
+    }
+
+    #[cfg(windows)]
+    fn accept(&mut self, next: Release) -> Result<(), String> {
+        if !next.valid() || next.id != self.id || parts(&next.version) < parts(&self.version) {
+            return Err(
+                "The release feed is behind or invalid. Keeping the previous listing.".into(),
+            );
+        }
+        if self.version == next.version {
+            if self.url == next.url {
+                // Keep the bundled digest if Oracle also lists this signed build.
+                if self.size != next.size || (!next.sha256.is_empty() && self.sha256 != next.sha256)
+                {
+                    return Err(
+                        "The publisher changed this file. The verified build is still selected."
+                            .into(),
+                    );
+                }
+                return Ok(());
+            }
+            if self.revision(&next.url) <= self.revision(&self.url) {
+                return Err(
+                    "Could not confirm a newer build. Keeping the previous listing.".into(),
+                );
+            }
+        }
+        *self = next;
+        Ok(())
+    }
+
+    fn progress(
+        &self,
+        notify: Observer<'_>,
+        phase: &'static str,
+        received: u64,
+    ) -> Result<(), String> {
+        if notify(DownloadProgress {
+            id: self.id,
+            phase,
+            received,
+            total: self.size,
+        }) {
+            Ok(())
+        } else {
+            Err("Installation cancelled. Your existing runtime is unchanged.".into())
+        }
+    }
+    #[cfg(windows)]
+    fn download(&self, path: &Path, notify: Observer<'_>) -> Result<(), String> {
+        download_file(&self.url, self.size, path, |n| {
+            self.progress(notify, "download", n)
+        })
+    }
+}
+
+pub(crate) fn download_file(
+    url: &str,
+    size: u64,
+    path: &Path,
+    progress: impl Fn(u64) -> Result<(), String>,
+) -> Result<(), String> {
+    use std::{process::Stdio, time::Duration};
+    progress(0)?;
+    let mut child = curl(url, size, 1800)?
+        .arg("--output")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(err)?;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let out = child.wait_with_output().map_err(err)?;
+                if out.status.success() {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "Download failed. {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            Ok(None) => {
+                let received = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                if let Err(e) = progress(received) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(e);
+                }
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err(e));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+impl Release {
+    fn valid(&self) -> bool {
+        let source = match self.id {
+            Apache => "https://www.apachelounge.com/download/",
+            Php => "https://downloads.php.net/~windows/releases/",
+            Mysql => "https://cdn.mysql.com/Downloads/MySQL-",
+            Postgresql => "https://get.enterprisedb.com/postgresql/",
+        };
+        self.url.starts_with(source)
+            && self.url.ends_with(".zip")
+            && !self.url.contains("..")
+            && (1..=1024 * 1024 * 1024).contains(&self.size)
+            && self.version.len() < 32
+            && self
+                .version
+                .bytes()
+                .all(|c| c.is_ascii_digit() || c == b'.')
+            && parts(&self.version).is_some()
+            && ((self.id == Mysql && self.sha256.is_empty())
+                || (self.sha256.len() == 64 && self.sha256.bytes().all(|b| b.is_ascii_hexdigit())))
+    }
+    fn required(&self) -> &'static [&'static str] {
+        match self.id {
+            Apache => &[
+                "bin/httpd.exe",
+                "modules/mod_rewrite.so",
+                "bin/libhttpd.dll",
+            ],
+            Php => &[
+                "php.exe",
+                "php8apache2_4.dll",
+                "php8ts.dll",
+                "ext/php_pdo_mysql.dll",
+                "ext/php_pdo_pgsql.dll",
+            ],
+            Mysql => &["bin/mysqld.exe", "bin/mysql.exe", "bin/mysqladmin.exe"],
+            Postgresql => &[
+                "bin/postgres.exe",
+                "bin/psql.exe",
+                "bin/pg_ctl.exe",
+                "bin/initdb.exe",
+            ],
+        }
+    }
+    fn target(&self, home: &Path) -> PathBuf {
+        let dir = home.join("runtimes").join(self.id.folder());
+        let target = dir.join(&self.version);
+        if let Some(build) = self.revision(&self.url) {
+            if fs::read_to_string(target.join(".source")).is_ok_and(|url| url != self.url) {
+                return dir.join(format!("{}-build{build}", self.version));
+            }
+        }
+        target
+    }
+
+    fn migration(&self, manager: &Manager) -> Option<String> {
+        let version = match self.id {
+            Postgresql => format!("postgres-{}", self.version.split('.').next()?),
+            Mysql => format!(
+                "mysql-{}",
+                self.version
+                    .split('.')
+                    .take(3)
+                    .collect::<Vec<_>>()
+                    .join(".")
+            ),
+            _ => return None,
+        };
+        for p in manager.cfg.projects.iter().chain(&manager.cfg.archived) {
+            let data = manager
+                .home
+                .join("projects")
+                .join(&p.id)
+                .join(self.id.folder())
+                .join("data");
+            if !matches!(data.try_exists(), Ok(false))
+                && !fs::read_to_string(data.join(".liteamp-runtime"))
+                    .is_ok_and(|marker| crate::db::compatible_runtime(&marker, &version))
+            {
+                return Some(format!("{} has data from another or unknown release. Back it up and migrate before switching versions.",p.name));
+            }
+        }
+        None
+    }
+    fn info(&self, manager: &Manager, notice: &str) -> RuntimePackage {
+        let path = Path::new(self.id.path(&manager.cfg.settings));
+        let installed = path
+            .is_file()
+            .then(|| known_version(self.id.path(&manager.cfg.settings)));
+        let mut result = RuntimePackage {
+            id: self.id,
+            status: "available",
+            size: self.size,
+            version: self.version.clone(),
+            note: String::new(),
+            installed,
+            check_error: (!notice.is_empty()).then(|| notice.to_string()),
+        };
+        if !MANAGED {
+            result.size = 0;
+            result.version.clear();
+            result.status = "manual";
+            result.note =
+                "Use a native build for this CPU and set the executable path below.".into();
+            return result;
+        }
+        let active = result.installed.as_deref().and_then(parts);
+        let managed = path.starts_with(manager.home.join("runtimes").join(self.id.folder()));
+        if result.installed.is_some() && !managed {
+            result.installed = Some("Custom path".into());
+            result.note =
+                "Installing will switch this path to a managed copy and keep your original files."
+                    .into();
+        } else if active.is_some() && active >= parts(&self.version) {
+            result.status = "installed";
+            if active > parts(&self.version) {
+                result.version.clear();
+                result.note = "The installed version is newer than this listing.".into();
+            } else if let Some(new) = self.revision(&self.url) {
+                let previous = path
+                    .ancestors()
+                    .nth(2)
+                    .and_then(|dir| fs::read_to_string(dir.join(".source")).ok())
+                    .and_then(|url| self.revision(&url));
+                if previous.is_some_and(|old| old < new) {
+                    result.status = "update";
+                    result.version = format!("{} (build {new})", self.version);
+                }
+            }
+        } else if result.installed.is_some() {
+            result.status = "update";
+        }
+        if result.status != "installed" {
+            if let Some(note) = self.migration(manager) {
+                result.status = "migration";
+                result.note = note;
+            } else if result.status == "update" && matches!(self.id, Mysql | Postgresql) {
+                result.note = "Back up your databases before updating.".into();
+            }
+        }
+        result
+    }
+}
+
+impl Manager {
+    pub fn runtime_packages(&self, catalog: &Catalog) -> Vec<RuntimePackage> {
+        #[cfg(unix)]
+        return catalog.1.iter().map(|item|{
+            let mut note=item.note.clone();
+            if matches!(item.id,Mysql|Postgresql){
+                note.push_str(" Back up existing databases and check migration requirements before upgrading.");
+            }
+            RuntimePackage{id:item.id,installed:item.installed.clone(),version:item.version.clone(),size:0,status:"manual",note,check_error:item.error.clone()}
+        }).collect();
+        #[cfg(windows)]
+        catalog
+            .0
+            .iter()
+            .map(|(r, note)| r.info(self, note))
+            .collect()
+    }
+    pub fn install_package(&mut self, catalog: &Catalog, id: ServiceId) -> Result<(), String> {
+        self.install_with_progress(catalog, id, &|_| true)
+    }
+    pub fn install_with_progress(
+        &mut self,
+        catalog: &Catalog,
+        id: ServiceId,
+        notify: Observer<'_>,
+    ) -> Result<(), String> {
+        self.require_stopped()?;
+        let release = catalog
+            .0
+            .iter()
+            .find(|(r, _)| r.id == id)
+            .ok_or("Unknown runtime.")?;
+        self.install(&release.0, None, notify)
+    }
+    /// Offline provisioning accepts only the exact archives pinned at build time.
+    pub fn install_pinned_archive(&mut self, id: ServiceId, file: &Path) -> Result<(), String> {
+        self.require_stopped()?;
+        let releases = Catalog::default();
+        let (pin, _) = releases
+            .0
+            .iter()
+            .find(|(r, _)| r.id == id)
+            .ok_or("Unknown runtime.")?;
+        self.install(pin, Some(file), &|_| true)
+    }
+
+    fn install(
+        &mut self,
+        r: &Release,
+        offline: Option<&Path>,
+        notify: Observer<'_>,
+    ) -> Result<(), String> {
+        if !MANAGED || !r.valid() {
+            return Err("This package is unavailable for this platform.".into());
+        }
+        let package = r.info(self, "");
+        if package.status == "installed" {
+            return Ok(());
+        }
+        if package.status == "migration" {
+            return Err(package.note);
+        }
+        let target = r.target(&self.home);
+        let parent = target.parent().unwrap();
+        crate::config::private_dir(parent)?;
+        if !target.exists() {
+            let stage = tempfile::Builder::new()
+                .prefix(".stage-")
+                .tempdir_in(parent)
+                .map_err(err)?;
+            if let Some(archive) = offline {
+                r.verify_and_extract(archive, stage.path(), notify)?;
+            } else {
+                #[cfg(windows)]
+                {
+                    let archive = tempfile::NamedTempFile::new_in(parent)
+                        .map_err(err)?
+                        .into_temp_path();
+                    r.download(&archive, notify)?;
+                    r.verify_and_extract(&archive, stage.path(), notify)?;
+                }
+            }
+            r.validate_files(stage.path())?;
+            fs::write(stage.path().join(".source"), &r.url).map_err(err)?;
+            fs::rename(stage.path(), &target).map_err(err)?;
+        }
+        r.validate_files(&target)?;
+        if fs::read_to_string(target.join(".source")).ok().as_ref() != Some(&r.url) {
+            return Err(
+                "An unrelated build occupies this version folder. Check the existing files.".into(),
+            );
+        }
+        let mut cfg = self.cfg.clone();
+        r.id.set_path(
+            &mut cfg.settings,
+            target.join(r.required()[0]).to_string_lossy().into_owned(),
+        );
+        cfg.persist(&self.home)?;
+        self.cfg = cfg;
+        self.record(
+            r.id.name(),
+            format!("Installed {} in the LiteAMP runtime folder.", r.version),
+        );
+        Ok(())
+    }
+}
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+impl Release {
+    fn validate_files(&self, base: &Path) -> Result<(), String> {
+        for f in self.required() {
+            if !base.join(f).is_file() {
+                return Err(format!(
+                    "Incomplete {} package. Missing {f}.",
+                    self.id.name()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_and_extract(
+        &self,
+        archive: &Path,
+        stage: &Path,
+        notify: Observer<'_>,
+    ) -> Result<(), String> {
+        use sha2::{Digest, Sha256};
+        self.progress(notify, "verify", self.size)?;
+        let mut file = fs::File::open(archive).map_err(err)?;
+        if file.metadata().map_err(err)?.len() != self.size {
+            return Err("The download is incomplete.".into());
+        }
+        if self.sha256.is_empty() {
+            #[cfg(windows)]
+            crate::mysql_verify::verify(
+                archive,
+                fetch_text(&format!("{}.asc", self.url))?.as_bytes(),
+            )?;
+            #[cfg(not(windows))]
+            return Err("Signature verification unavailable.".into());
+        } else {
+            let mut hasher = Sha256::new();
+            std::io::copy(&mut file, &mut hasher).map_err(err)?;
+            if format!("{:x}", hasher.finalize()) != self.sha256 {
+                return Err("The SHA-256 checksum does not match. Nothing was installed.".into());
+            }
+        }
+        let mut zip = zip::ZipArchive::new(file).map_err(err)?;
+        let mut budget = 3 * 1024 * 1024 * 1024u64;
+        let folder = match self.id {
+            Apache => "Apache24".into(),
+            Php => String::new(),
+            Postgresql => "pgsql".into(),
+            Mysql => format!("mysql-{}-winx64", self.version),
+        };
+        if zip.len() > 25000 {
+            return Err("Too many files in the download.".into());
+        }
+        for i in 0..zip.len() {
+            if i % 64 == 0 {
+                self.progress(notify, "extract", self.size)?;
+            }
+            let mut entry = zip.by_index(i).map_err(err)?;
+            if entry.is_dir() {
+                continue;
+            }
+            let name = entry.enclosed_name().ok_or("Unsafe archive path.")?;
+            if entry.is_symlink()
+                || entry.name().contains([':', '\\'])
+                || name
+                    .components()
+                    .any(|c| !matches!(c, std::path::Component::Normal(_)))
+            {
+                return Err("Unsupported archive entry.".into());
+            }
+            let Ok(path) = name.strip_prefix(&folder) else {
+                continue;
+            };
+            let lower = path.to_string_lossy().to_ascii_lowercase();
+            if self.id == Mysql
+                && (path.starts_with("lib/plugin/debug") || path.starts_with("lib/mecab"))
+            {
+                continue;
+            }
+            if ["include", "doc", "StackBuilder", "pgAdmin 4", "dev"]
+                .iter()
+                .any(|d| path.starts_with(d))
+                || [".pdb", ".lib", ".exp", "-debug.dll"]
+                    .iter()
+                    .any(|s| lower.ends_with(s))
+            {
+                continue;
+            }
+            budget = budget
+                .checked_sub(entry.size())
+                .ok_or("The package exceeds the extraction limit.")?;
+            let out = stage.join(path);
+            fs::create_dir_all(out.parent().unwrap()).map_err(err)?;
+            let mut dest = fs::File::create_new(out).map_err(err)?;
+            if std::io::copy(&mut entry, &mut dest).map_err(err)? != entry.size() {
+                return Err("Truncated runtime file.".into());
+            }
+        }
+        self.progress(notify, "extract", self.size)
+    }
+}
+
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+
+    fn previous() -> (tempfile::TempDir, Manager, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut manager = Manager::open(tmp.path().to_owned()).unwrap();
+        let old = tmp.path().join("runtimes/apache/2.4.59/bin/httpd.exe");
+        fs::create_dir_all(old.parent().unwrap()).unwrap();
+        fs::write(&old, b"original server").unwrap();
+        manager.cfg.settings.httpd = old.to_string_lossy().into_owned();
+        manager.cfg.persist(&manager.home).unwrap();
+        (tmp, manager, old)
+    }
+
+    fn fixture(tmp: &Path, filenames: &[&str]) -> (Release, PathBuf) {
+        let mut r = Catalog::default().0.remove(0).0;
+        let path = tmp.join("fixture.zip");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+        for name in filenames {
+            zip.start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"mock server").unwrap();
+        }
+        drop(zip.finish().unwrap());
+        let bytes = fs::read(&path).unwrap();
+        r.size = bytes.len() as u64;
+        r.sha256 = format!("{:x}", Sha256::digest(&bytes));
+        (r, path)
+    }
+    const ARCHIVE: &[&str] = &[
+        "Apache24/bin/httpd.exe",
+        "Apache24/modules/mod_rewrite.so",
+        "Apache24/bin/libhttpd.dll",
+    ];
+    #[test]
+    fn bad_packages_never_replace_installed_build() {
+        let (tmp, mut manager, old) = previous();
+        let before = fs::read(tmp.path().join("projects.json")).unwrap();
+        for files in [ARCHIVE, &["Apache24/bin/httpd.exe"], &["../escape.exe"]] {
+            let (mut r, path) = fixture(tmp.path(), files);
+            if files == ARCHIVE {
+                r.sha256 = "0".repeat(64);
+                assert!(manager
+                    .install(&r, Some(&path), &|_| true)
+                    .unwrap_err()
+                    .contains("SHA-256"));
+            } else {
+                assert!(manager.install(&r, Some(&path), &|_| true).is_err());
+            }
+            assert!(!r.target(tmp.path()).exists());
+            assert!(!tmp.path().join("escape.exe").exists());
+            assert_eq!(fs::read(&old).unwrap(), b"original server");
+            assert_eq!(fs::read(tmp.path().join("projects.json")).unwrap(), before);
+        }
+    }
+    #[test]
+    fn cancelled_extraction_is_never_activated() {
+        let (tmp, mut manager, old) = previous();
+        let (r, path) = fixture(tmp.path(), ARCHIVE);
+        let e = manager
+            .install(&r, Some(&path), &|p| p.phase != "extract")
+            .unwrap_err();
+        assert!(e.contains("cancelled"));
+        assert!(!r.target(tmp.path()).exists());
+        assert_eq!(Path::new(&manager.cfg.settings.httpd), old);
+    }
+    #[test]
+    fn same_version_repack_is_an_update_and_retains_previous_files() {
+        let (tmp, mut manager, _) = previous();
+        let (mut r, path) = fixture(tmp.path(), ARCHIVE);
+        manager.install(&r, Some(&path), &|_| true).unwrap();
+        let first = manager.cfg.settings.httpd.clone();
+        let original = r.clone();
+        let mut newer = r.clone();
+        newer.url = newer.url.replace("261209", "261219");
+        r.accept(newer).unwrap();
+        assert_eq!(r.info(&manager, "").status, "update");
+        assert!(r.accept(original).is_err());
+        manager.install(&r, Some(&path), &|_| true).unwrap();
+        assert_ne!(manager.cfg.settings.httpd, first);
+        assert!(Path::new(&first).is_file());
+        assert_eq!(r.info(&manager, "").status, "installed");
+    }
+    #[test]
+    fn successful_update_is_persistent_and_never_downgrades() {
+        let (tmp, mut manager, old) = previous();
+        let (mut r, path) = fixture(tmp.path(), ARCHIVE);
+        assert_eq!(r.info(&manager, "").status, "update");
+        manager.install(&r, Some(&path), &|_| true).unwrap();
+        drop(manager);
+        let manager = Manager::open(tmp.path().to_owned()).unwrap();
+        assert_eq!(r.info(&manager, "").status, "installed");
+        assert_eq!(
+            fs::read(&manager.cfg.settings.httpd).unwrap(),
+            b"mock server"
+        );
+        assert_eq!(fs::read(old).unwrap(), b"original server");
+        r.version = "2.4.59".into();
+        assert_eq!(r.info(&manager, "").status, "installed");
+        assert!(r.info(&manager, "").version.is_empty());
+    }
+    #[test]
+    #[ignore = "downloads a real Apache archive from the vendor"]
+    fn live_apache_update() {
+        let (_tmp, mut manager, old) = previous();
+        let mut list = Catalog::default();
+        list.refresh();
+        let (r, notice) = &list.0[0];
+        assert!(notice.is_empty(), "{notice}");
+        assert_eq!(r.info(&manager, "").status, "update");
+        let calls = std::cell::Cell::new(0);
+        let cancelled = manager.install_with_progress(&list, Apache, &|p| {
+            assert_eq!(p.phase, "download");
+            calls.set(calls.get() + 1);
+            calls.get() < 2
+        });
+        assert!(cancelled.unwrap_err().contains("cancelled"));
+        assert!(!r.target(&manager.home).exists());
+        let phases = std::cell::RefCell::new(Vec::new());
+        manager
+            .install_with_progress(&list, Apache, &|p| {
+                phases.borrow_mut().push(p.phase);
+                true
+            })
+            .unwrap();
+        phases.borrow_mut().dedup();
+        assert_eq!(phases.into_inner(), ["download", "verify", "extract"]);
+        assert_eq!(r.info(&manager, "").status, "installed");
+        assert_eq!(fs::read(old).unwrap(), b"original server");
+        r.validate_files(&r.target(&manager.home)).unwrap();
+    }
+}

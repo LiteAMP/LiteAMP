@@ -1,0 +1,11 @@
+[workspace]
+members = ["crates/engine", "src-tauri"]
+resolver = "2"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+opt-level = "s"
+strip = true
+codegen-units = 8

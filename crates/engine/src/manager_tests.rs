@@ -1,0 +1,481 @@
+//! Workspace tests never launch services or open the system credential store.
+use crate::{Action, LaunchPreferences, Manager, Project, ServiceId};
+use std::{
+    fs,
+    net::{Ipv4Addr, TcpListener},
+    path::Path,
+};
+
+fn workspace() -> (tempfile::TempDir, Manager) {
+    let scratch = tempfile::tempdir().unwrap();
+    let manager = Manager::open(scratch.path().join("workspace")).unwrap();
+    (scratch, manager)
+}
+
+fn project(manager: &Manager) -> Project {
+    let root = manager.home.parent().unwrap().join("My site/public");
+    fs::create_dir_all(&root).unwrap();
+    Project {
+        template: None,
+        admin_user: String::new(),
+        id: String::new(),
+        name: "  Test site  ".into(),
+        root: root.to_str().unwrap().to_owned(),
+        port: manager.cfg.alternative().unwrap(),
+        host: "".into(),
+        https: false,
+        https_port: 8443,
+        mail: false,
+        mail_port: 1025,
+        mysql: true,
+        postgresql: true,
+        pinned: true,
+    }
+}
+
+#[test]
+fn legacy_workspaces_keep_launch_disabled_without_a_rewrite() {
+    let (_scratch, manager) = workspace();
+    let home = manager.home.clone();
+    let file = home.join("projects.json");
+    let defaults = LaunchPreferences::default();
+    assert!(!defaults.start_services && !defaults.start_in_tray && !defaults.close_to_tray);
+    assert_eq!(manager.launch_preferences(), defaults);
+    drop(manager);
+
+    let mut old: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    old.as_object_mut().unwrap().remove("launch").unwrap();
+    let bytes = serde_json::to_vec(&old).unwrap();
+    fs::write(&file, &bytes).unwrap();
+    let mut manager = Manager::open(home.clone()).unwrap();
+    assert_eq!(manager.snapshot().launch, defaults);
+    manager.start_on_launch().unwrap();
+    assert!(!manager.running());
+    assert_eq!(fs::read(&file).unwrap(), bytes);
+
+    let tray_only = serde_json::from_str::<LaunchPreferences>(r#"{"startInTray":true}"#).unwrap();
+    assert!(tray_only.start_in_tray && !tray_only.start_services && !tray_only.close_to_tray);
+    manager.save_launch(tray_only).unwrap();
+    let snapshot = serde_json::to_value(manager.snapshot()).unwrap();
+    assert_eq!(
+        snapshot["launch"],
+        serde_json::json!({"startServices":false,"startInTray":true,"closeToTray":false})
+    );
+    assert!(snapshot.get("launchError").unwrap().is_null());
+    drop(manager);
+    let mut reopened = Manager::open(home).unwrap();
+    assert_eq!(reopened.launch_preferences(), tray_only);
+    reopened.start_on_launch().unwrap();
+    assert!(!reopened.running());
+}
+
+#[test]
+fn close_to_tray_persists_independently_of_startup() {
+    let (_scratch, mut manager) = workspace();
+    let home = manager.home.clone();
+    manager
+        .save_launch(LaunchPreferences {
+            close_to_tray: true,
+            ..Default::default()
+        })
+        .unwrap();
+    drop(manager);
+
+    let mut reopened = Manager::open(home).unwrap();
+    let launch = reopened.launch_preferences();
+    assert!(launch.close_to_tray && !launch.start_in_tray && !launch.start_services);
+    reopened.start_on_launch().unwrap();
+    assert!(!reopened.running());
+    assert_eq!(reopened.snapshot().launch, launch);
+}
+
+#[test]
+fn launch_conflict_logs_once_without_changing_project_or_port() {
+    let (_scratch, mut manager) = workspace();
+    let home = manager.home.clone();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut selected = manager.cfg.current().clone();
+    selected.port = listener.local_addr().unwrap().port();
+    manager.save_project(selected.clone()).unwrap();
+    manager
+        .save_launch(LaunchPreferences {
+            start_services: true,
+            ..Default::default()
+        })
+        .unwrap();
+    drop(manager);
+    let mut manager = Manager::open(home.clone()).unwrap();
+    let before = fs::read(home.join("projects.json")).unwrap();
+    let count = manager.snapshot().logs.len();
+    assert!(!manager.running());
+    let error = manager.start_on_launch().unwrap_err();
+    assert!(error.contains(&selected.name) && error.contains(&selected.port.to_string()));
+    manager.start_on_launch().unwrap();
+    let snapshot = manager.snapshot();
+    assert_eq!(snapshot.logs.len(), count + 1);
+    assert_eq!(snapshot.logs[0].text, error);
+    assert_eq!(snapshot.launch_error.as_ref(), Some(&error));
+    assert_eq!(
+        serde_json::to_value(&snapshot).unwrap()["launchError"],
+        error
+    );
+    assert!(snapshot.alternative.is_some());
+    assert!(!manager.running());
+    assert_eq!(manager.cfg.current(), &selected);
+    assert_eq!(fs::read(home.join("projects.json")).unwrap(), before);
+    manager.save_launch(LaunchPreferences::default()).unwrap();
+    assert!(!manager.snapshot().launch.start_services);
+    manager.control(Action::Stop, None, None).unwrap();
+    assert!(manager.control(Action::Start, None, None).is_err());
+    assert_eq!(manager.snapshot().launch_error, Some(error));
+    manager.save_project(project(&manager)).unwrap();
+    assert!(manager.snapshot().launch_error.is_none());
+    manager.select(selected.id).unwrap();
+    assert!(manager.snapshot().launch_error.is_none());
+}
+
+#[test]
+fn lock_is_exclusive_per_workspace_and_released_on_drop() {
+    let (scratch, manager) = workspace();
+    let path = manager.home.clone();
+    assert!(Manager::open(path.clone()).is_err());
+    let _other = Manager::open(scratch.path().join("other")).unwrap();
+    drop(manager);
+    assert!(Manager::open(path).is_ok());
+}
+
+#[test]
+fn removed_project_keeps_files_and_recovers_identity_after_reopening() {
+    let (_scratch, mut manager) = workspace();
+    let home = manager.home.clone();
+    let welcome = manager.cfg.selected.clone();
+    assert!(manager.remove(welcome.clone()).is_err());
+    let site = project(&manager);
+    let index = Path::new(&site.root).join("index.php");
+    fs::write(&index, "user code").unwrap();
+    manager.save_project(site.clone()).unwrap();
+    let saved = manager.cfg.current().clone();
+    assert_eq!(saved.name, "Test site");
+    assert_ne!(saved.id, welcome);
+    let private = home.join("projects").join(&saved.id);
+    fs::create_dir_all(&private).unwrap();
+    fs::write(private.join("sentinel"), "private data").unwrap();
+    drop(manager);
+
+    let mut manager = Manager::open(home.clone()).unwrap();
+    assert_eq!(manager.cfg.current(), &saved);
+    assert!(manager.save_project(site.clone()).is_err());
+    manager.remove(saved.id.clone()).unwrap();
+    assert_eq!(manager.cfg.selected, welcome);
+    assert!(manager.select(saved.id.clone()).is_err());
+    drop(manager);
+
+    let mut manager = Manager::open(home).unwrap();
+    assert_eq!(manager.cfg.archived, std::slice::from_ref(&saved));
+    manager.save_project(site).unwrap();
+    assert_eq!(manager.cfg.current(), &saved);
+    assert!(manager.cfg.archived.is_empty());
+    assert_eq!(fs::read_to_string(index).unwrap(), "user code");
+    assert_eq!(
+        fs::read_to_string(private.join("sentinel")).unwrap(),
+        "private data"
+    );
+}
+
+#[test]
+fn rejected_changes_leave_disk_and_selection_unchanged() {
+    let (_scratch, mut manager) = workspace();
+    let file = manager.home.join("projects.json");
+    let bytes = fs::read(&file).unwrap();
+    let params = manager.cfg.settings.clone();
+    let welcome = manager.cfg.current().clone();
+    let mut site = project(&manager);
+    for port in [0, 81, 443, params.mysql_port, params.postgres_port] {
+        site.port = port;
+        assert!(manager.save_project(site.clone()).is_err());
+    }
+    site.port = manager.cfg.alternative().unwrap();
+    for name in ["", "  ", "WELCOME", "bad\nname"] {
+        site.name = name.into();
+        assert!(manager.save_project(site.clone()).is_err());
+    }
+    for port in [params.postgres_port, welcome.port] {
+        let mut invalid = params.clone();
+        invalid.mysql_port = port;
+        assert!(manager.save_settings(invalid).is_err());
+    }
+    assert_eq!(manager.cfg.current(), &welcome);
+    assert_eq!(manager.cfg.settings, params);
+    assert_eq!(fs::read(file).unwrap(), bytes);
+}
+
+#[test]
+fn service_logs_follow_current_project_and_never_create_missing_files() {
+    let (_scratch, mut manager) = workspace();
+    let work = manager.home.join("projects").join(&manager.cfg.selected);
+    for (id, path) in [
+        (ServiceId::Apache, "web/error.log"),
+        (ServiceId::Mysql, "mysql/data/slow.log"),
+        (ServiceId::Postgresql, "postgresql/data/slow.log"),
+    ] {
+        assert!(manager.service_log(id).is_err());
+        let expected = work.join(path);
+        assert!(!expected.exists());
+        fs::create_dir_all(expected.parent().unwrap()).unwrap();
+        fs::write(&expected, "").unwrap();
+        assert_eq!(manager.service_log(id).unwrap(), expected);
+    }
+    assert_eq!(
+        manager.service_log(ServiceId::Php).unwrap(),
+        work.join("web/error.log")
+    );
+    manager.save_project(project(&manager)).unwrap();
+    for id in ServiceId::ALL {
+        assert!(manager.service_log(id).is_err());
+    }
+}
+
+#[test]
+fn old_workspaces_gain_defaults_and_all_services_keep_saved_options() {
+    let (_scratch, manager) = workspace();
+    let home = manager.home.clone();
+    let file = home.join("projects.json");
+    let project = manager.cfg.current().clone();
+    let before = manager.cfg.settings.clone();
+    drop(manager);
+
+    let mut old = serde_json::from_slice::<serde_json::Value>(&fs::read(&file).unwrap()).unwrap();
+    for k in [
+        "apacheOptions",
+        "phpOptions",
+        "mysqlOptions",
+        "postgresOptions",
+    ] {
+        old["settings"].as_object_mut().unwrap().remove(k).unwrap();
+    }
+    let bytes = serde_json::to_vec(&old).unwrap();
+    fs::write(&file, &bytes).unwrap();
+    let mut manager = Manager::open(home.clone()).unwrap();
+    assert_eq!(manager.snapshot().settings, before);
+    assert_eq!(fs::read(&file).unwrap(), bytes);
+
+    let mut next = before;
+    next.apache_options.keep_alive_timeout_sec = 25;
+    next.php_options.debug = true;
+    next.php_options.upload_mb = 96;
+    next.php_options.post_mb = 128;
+    next.mysql_options.slow_query_log = true;
+    next.postgres_options.work_mem_mb = 24;
+    manager.save_settings(next.clone()).unwrap();
+    drop(manager);
+    let mut reopened = Manager::open(home).unwrap();
+    assert_eq!(reopened.snapshot().settings, next);
+    assert_eq!(reopened.cfg.current(), &project);
+    let saved = fs::read(&file).unwrap();
+    for index in 0..4 {
+        let mut bad = next.clone();
+        match index {
+            0 => bad.php_options.post_mb = 8,
+            1 => bad.apache_options.timeout_sec = 0,
+            2 => bad.mysql_options.max_connections = 0,
+            _ => bad.postgres_options.slow_query_ms = -5,
+        }
+        assert!(reopened.save_settings(bad).is_err());
+        assert_eq!(reopened.snapshot().settings, next);
+        assert_eq!(fs::read(&file).unwrap(), saved);
+    }
+}
+
+#[test]
+fn invalid_saved_id_does_not_overwrite_existing_workspace() {
+    let (_scratch, manager) = workspace();
+    let home = manager.home.clone();
+    drop(manager);
+    let file = home.join("projects.json");
+    let mut config: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    config["selected"] = "../other".into();
+    config["projects"][0]["id"] = "../other".into();
+    let malformed = serde_json::to_vec(&config).unwrap();
+    fs::write(&file, &malformed).unwrap();
+    assert!(Manager::open(home).is_err());
+    assert_eq!(fs::read(file).unwrap(), malformed);
+}
+
+#[test]
+fn rejects_private_document_roots_and_ancestors() {
+    let (scratch, mut manager) = workspace();
+    let mut site = project(&manager);
+    for path in [
+        scratch.path().to_owned(),
+        manager.home.clone(),
+        manager.home.join("sample"),
+        manager.home.join("sample/public/.."),
+    ] {
+        site.root = path.to_str().unwrap().to_owned();
+        assert!(manager.save_project(site.clone()).is_err());
+    }
+    assert_eq!(manager.cfg.projects.len(), 1);
+}
+
+#[test]
+fn occupied_web_port_offers_an_unassigned_alternative() {
+    let (_scratch, mut manager) = workspace();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let busy = listener.local_addr().unwrap().port();
+    let mut settings = manager.cfg.settings.clone();
+    // Snapshot only checks file existence. No executable will be launched.
+    settings.httpd = manager.home.join("projects.json").to_str().unwrap().into();
+    let next = if busy < 65534 { busy + 1 } else { 1024 };
+    settings.mysql_port = next;
+    settings.postgres_port = next + 1;
+    manager.save_settings(settings).unwrap();
+    let mut welcome = manager.cfg.current().clone();
+    welcome.port = busy;
+    manager.save_project(welcome).unwrap();
+    let state = manager.snapshot();
+    let apache = state
+        .services
+        .iter()
+        .find(|s| s.id == ServiceId::Apache)
+        .unwrap();
+    assert!(apache.issue.as_ref().unwrap().contains(&busy.to_string()));
+    let offered = state.alternative.unwrap();
+    assert!(![busy, next, next + 1].contains(&offered));
+    assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, offered)).is_ok());
+    drop(listener);
+    assert!(manager.snapshot().alternative.is_none());
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn archived_data_blocks_incompatible_database_updates() {
+    use crate::Catalog;
+    let (_scratch, mut manager) = workspace();
+    manager.save_project(project(&manager)).unwrap();
+    let archived = manager.cfg.current().clone();
+    manager.remove(archived.id.clone()).unwrap();
+    let catalog = Catalog::default();
+    let package = |m: &Manager, id| {
+        m.runtime_packages(&catalog)
+            .into_iter()
+            .find(|r| r.id == id)
+            .unwrap()
+    };
+    for (id, incompatible) in [
+        (ServiceId::Mysql, "mysql-8.0.1"),
+        (ServiceId::Postgresql, "postgres-14"),
+    ] {
+        let data = manager
+            .home
+            .join("projects")
+            .join(&archived.id)
+            .join(id.folder())
+            .join("data");
+        let marker = data.join(".liteamp-runtime");
+        let release = package(&manager, id);
+        assert_ne!(release.status, "migration");
+        fs::create_dir_all(&data).unwrap();
+        assert_eq!(package(&manager, id).status, "migration");
+        fs::write(&marker, incompatible).unwrap();
+        let blocked = package(&manager, id);
+        assert_eq!(blocked.status, "migration");
+        assert!(blocked.note.contains(&archived.name));
+        assert_eq!(
+            manager
+                .install_pinned_archive(id, &data.join("absent.zip"))
+                .unwrap_err(),
+            blocked.note
+        );
+        assert_eq!(fs::read_to_string(&marker).unwrap(), incompatible);
+        let mut series = release.version.split('.');
+        let compatible = if id == ServiceId::Mysql {
+            format!("mysql-{}", series.take(3).collect::<Vec<_>>().join("."))
+        } else {
+            format!("postgres-{}", series.next().unwrap())
+        };
+        fs::write(marker, compatible).unwrap();
+        assert_eq!(package(&manager, id).status, release.status);
+    }
+}
+
+#[test]
+fn old_projects_load_without_changing_urls_or_enabling_services() {
+    let (_scratch, manager) = workspace();
+    let home = manager.home.clone();
+    let file = home.join("projects.json");
+    let id = manager.cfg.selected.clone();
+    let port = manager.cfg.current().port;
+    let mut saved = serde_json::to_value(&manager.cfg).unwrap();
+    drop(manager);
+    for key in ["host", "https", "httpsPort", "mail", "mailPort"] {
+        saved["projects"][0].as_object_mut().unwrap().remove(key);
+    }
+    fs::write(file, serde_json::to_vec(&saved).unwrap()).unwrap();
+    let mut manager = Manager::open(home).unwrap();
+    let p = manager.cfg.current();
+    assert_eq!(p.id, id);
+    assert_eq!(p.address(), format!("http://127.0.0.1:{port}/"));
+    assert!(!p.https && !p.mail);
+    assert_eq!((p.https_port, p.mail_port), (8443, 1025));
+    assert!(!manager.snapshot().mail_running);
+    assert!(!manager.home.join("certs").exists());
+}
+#[test]
+fn standard_web_ports_are_shared_across_projects_and_omitted_from_urls() {
+    let (_tmp, mut manager) = workspace();
+    let mut welcome = manager.cfg.current().clone();
+    welcome.port = 80;
+    welcome.https = true;
+    welcome.https_port = 443;
+    manager.save_project(welcome.clone()).unwrap();
+    assert_eq!(
+        manager.cfg.current().address(),
+        "https://welcome.localhost/"
+    );
+    let mut shop = project(&manager);
+    shop.host = " Shop.Localhost ".into();
+    shop.port = 80;
+    shop.https = true;
+    shop.https_port = 443;
+    manager.save_project(shop).unwrap();
+    let mut shop = manager.cfg.current().clone();
+    assert_eq!(shop.address(), "https://shop.localhost/");
+    shop.https = false;
+    assert_eq!(shop.address(), "http://shop.localhost/");
+    shop.https = true;
+    shop.https_port = 8443;
+    assert_eq!(shop.address(), "https://shop.localhost:8443/");
+    assert!(!manager.home.join("certs").exists());
+}
+#[test]
+fn reject_duplicate_domains_port_conflicts_and_cross_project_actions() {
+    let (_scratch, mut manager) = workspace();
+    let mut p = project(&manager);
+    for host in [
+        "welcome.localhost",
+        "store.com",
+        "site.test:8000",
+        "https://site.test",
+        "abc..localhost",
+        "*.test",
+        "abc/../bad.test",
+    ] {
+        p.host = host.into();
+        assert!(manager.save_project(p.clone()).is_err(), "{host}");
+    }
+    p.host = "store.localhost".into();
+    p.https = true;
+    for https in [80, 0, p.port, manager.cfg.settings.mysql_port] {
+        p.https_port = https;
+        assert!(manager.save_project(p.clone()).is_err());
+    }
+    p.https_port = 8443;
+    p.mail = true;
+    for smtp in [443, 80, p.port, 8443, manager.cfg.settings.postgres_port] {
+        p.mail_port = smtp;
+        assert!(manager.save_project(p.clone()).is_err());
+    }
+    assert!(manager.mail_delete("stale", None).is_err());
+    assert!(manager.map_domain(true, "stale").is_err());
+    assert_eq!(manager.cfg.projects.len(), 1);
+}

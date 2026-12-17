@@ -1,0 +1,92 @@
+name: Desktop
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_call:
+    inputs:
+      package:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    name: Desktop on ${{ matrix.os }}
+    # The matching tag already runs the full matrix for a version-only commit.
+    if: inputs.package || github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'Release LiteAMP v')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-15, ubuntu-24.04]
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Verify versions and release tooling
+        run: npm run release:check
+
+      - name: Install stable Rust and rustfmt
+        run: rustup toolchain install stable --profile minimal --component rustfmt --no-self-update
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install Linux WebKit, tray and keyring dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential curl file pkg-config wget \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+            libxdo-dev librsvg2-dev libssl-dev libdbus-1-dev libsecret-1-dev
+
+      - run: npm ci --no-audit --no-fund
+      - run: cargo fetch --locked --target host-tuple
+      - name: Build the Tauri desktop app
+        if: ${{ !inputs.package }}
+        run: npm run desktop:build -- -- --locked
+
+      - name: Build and verify the native package
+        if: inputs.package
+        run: npm run release:build
+
+      # Live vendor and full-stack tests require an explicit opt-in.
+      - name: Run offline workspace tests
+        run: cargo test --workspace --locked --offline -- --test-threads=1
+
+      - name: Check for unexpected version or dependency changes
+        run: git diff --exit-code -- Cargo.lock package-lock.json package.json src-tauri/tauri.conf.json crates/engine/Cargo.toml src-tauri/Cargo.toml
+
+      - name: Upload verified package
+        if: inputs.package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: liteamp-${{ runner.os }}-${{ runner.arch }}
+          path: release-output/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+          overwrite: true

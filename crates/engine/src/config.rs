@@ -1,0 +1,448 @@
+use crate::{
+    database_options::{MysqlOptions, PostgresOptions},
+    web_options::{ApacheOptions, PhpOptions},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    env, fs,
+    io::Write,
+    net::{Ipv4Addr, TcpListener},
+    path::{Path, PathBuf},
+};
+use tempfile::NamedTempFile;
+use uuid::Uuid;
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct Project {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<crate::TemplateId>,
+    #[serde(
+        default,
+        rename = "adminUser",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub admin_user: String,
+    pub id: String,
+    pub name: String,
+    pub root: String,
+    pub port: u16,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub https: bool,
+    #[serde(default = "https_port", rename = "httpsPort")]
+    pub https_port: u16,
+    #[serde(default)]
+    pub mail: bool,
+    #[serde(default = "mail_port", rename = "mailPort")]
+    pub mail_port: u16,
+    pub mysql: bool,
+    pub postgresql: bool,
+    pub pinned: bool,
+}
+fn https_port() -> u16 {
+    8443
+}
+fn mail_port() -> u16 {
+    1025
+}
+
+impl Project {
+    pub fn hostname(&self) -> &str {
+        if self.host.is_empty() {
+            "127.0.0.1"
+        } else {
+            &self.host
+        }
+    }
+    pub fn address(&self) -> String {
+        let (scheme, port, default) = if self.https {
+            ("https", self.https_port, 443)
+        } else {
+            ("http", self.port, 80)
+        };
+        let suffix = if port == default {
+            String::new()
+        } else {
+            format!(":{port}")
+        };
+        format!("{scheme}://{}{suffix}/", self.hostname())
+    }
+}
+
+pub(crate) fn valid_domain(host: &str) -> bool {
+    host.len() <= 253
+        && (host.ends_with(".localhost") || host.ends_with(".test"))
+        && host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        })
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Settings {
+    pub httpd: String,
+    pub php: String,
+    pub fpm: String,
+    pub mysqld: String,
+    pub postgres: String,
+    pub mysql_port: u16,
+    pub postgres_port: u16,
+    #[serde(default)]
+    pub apache_options: ApacheOptions,
+    #[serde(default)]
+    pub php_options: PhpOptions,
+    #[serde(default)]
+    pub mysql_options: MysqlOptions,
+    #[serde(default)]
+    pub postgres_options: PostgresOptions,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            httpd: String::new(),
+            php: String::new(),
+            fpm: String::new(),
+            mysqld: String::new(),
+            postgres: String::new(),
+            mysql_port: 13306,
+            postgres_port: 15432,
+            apache_options: ApacheOptions::default(),
+            php_options: PhpOptions::default(),
+            mysql_options: MysqlOptions::default(),
+            postgres_options: PostgresOptions::default(),
+        }
+    }
+}
+
+#[derive(Copy, Clone, Default, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LaunchPreferences {
+    pub start_services: bool,
+    pub start_in_tray: bool,
+    pub close_to_tray: bool,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct Config {
+    pub projects: Vec<Project>,
+    pub selected: String,
+    pub settings: Settings,
+    #[serde(default)]
+    pub launch: LaunchPreferences,
+    #[serde(default)]
+    pub archived: Vec<Project>,
+}
+
+pub(crate) fn free(port: u16) -> bool {
+    (matches!(port, 80 | 443) || port >= 1024)
+        && !crate::web::loopback_occupied(port)
+        && TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
+}
+
+fn portable_path(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+pub fn suggested_root(path: &Path) -> String {
+    if path.join("public/index.php").is_file() {
+        portable_path(&path.join("public"))
+    } else {
+        portable_path(path)
+    }
+}
+
+pub(crate) fn private_dir(path: &Path) -> Result<(), String> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(path)
+        .map_err(|e| format!("Cannot create {}. {e}", path.display()))
+}
+
+pub fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
+    let parent = path.parent().ok_or("Missing parent folder.")?;
+    let mut file = NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    file.write_all(data)
+        .and_then(|_| file.as_file().sync_all())
+        .map_err(|e| e.to_string())?;
+    file.persist(path)
+        .map_err(|e| format!("Could not save {}. {e}", path.display()))?;
+    Ok(())
+}
+
+impl Config {
+    pub fn load(home: &Path) -> Result<Self, String> {
+        let file = home.join("projects.json");
+        if file.try_exists().map_err(|e| e.to_string())? {
+            let data = fs::read(&file).map_err(|e| e.to_string())?;
+            let cfg: Self = serde_json::from_slice(&data)
+                .map_err(|e| format!("Invalid project list at {}. {e}", file.display()))?;
+            cfg.validate()?;
+            return Ok(cfg);
+        }
+        let root = home.join("sample/public");
+        private_dir(&root)?;
+        let index = root.join("index.php");
+        if !index.exists() {
+            write_atomic(&index, include_bytes!("../sample/index.php"))?;
+        }
+        let selected = Uuid::new_v4().simple().to_string();
+        let settings = Settings::detect(home);
+        let port = (8080..=65535)
+            .find(|&p| p != settings.mysql_port && p != settings.postgres_port && free(p))
+            .ok_or("No web port is available.")?;
+        let project = Project {
+            template: None,
+            admin_user: String::new(),
+            id: selected.clone(),
+            name: "Welcome".into(),
+            root: portable_path(&root),
+            port,
+            host: "welcome.localhost".into(),
+            https: false,
+            https_port: https_port(),
+            mail: false,
+            mail_port: mail_port(),
+            mysql: false,
+            postgresql: false,
+            pinned: true,
+        };
+        let cfg = Self {
+            selected,
+            projects: vec![project],
+            settings,
+            launch: LaunchPreferences::default(),
+            archived: vec![],
+        };
+        cfg.persist(home)?;
+        Ok(cfg)
+    }
+
+    pub fn current(&self) -> &Project {
+        self.projects
+            .iter()
+            .find(|p| p.id == self.selected)
+            .expect("validated selection")
+    }
+
+    pub fn persist(&self, home: &Path) -> Result<(), String> {
+        self.validate()?;
+        let data = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        write_atomic(&home.join("projects.json"), &data)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let s = &self.settings;
+        s.apache_options.validate()?;
+        s.php_options.validate()?;
+        s.mysql_options.validate()?;
+        s.postgres_options.validate()?;
+        if s.mysql_port < 1024 || s.postgres_port < 1024 || s.mysql_port == s.postgres_port {
+            return Err("Choose distinct database ports from 1024 to 65535.".into());
+        }
+        if !self.projects.iter().any(|p| p.id == self.selected) {
+            return Err("Keep at least one selected project.".into());
+        }
+        let mut ids = std::collections::HashSet::new();
+        for p in self.projects.iter().chain(&self.archived) {
+            if p.id.len() != 32
+                || !p.id.bytes().all(|b| b.is_ascii_hexdigit())
+                || !ids.insert(&p.id)
+            {
+                return Err("Invalid or duplicate project ID.".into());
+            }
+        }
+        let mut hosts = std::collections::HashSet::new();
+        let mut names = std::collections::HashSet::new();
+        for p in &self.projects {
+            if p.name.trim().is_empty()
+                || p.name.chars().count() > 90
+                || p.name.chars().any(char::is_control)
+            {
+                return Err("Enter a project name with 1–90 characters.".into());
+            }
+            if !names.insert(p.name.to_lowercase()) {
+                return Err(format!("A project named {} already exists.", p.name));
+            }
+            if !p.host.is_empty() && (!valid_domain(&p.host) || !hosts.insert(&p.host)) {
+                return Err("Choose a unique local hostname such as shop.localhost or shop.test, without a protocol or port.".into());
+            }
+            if p.port != 80 && p.port < 1024 {
+                return Err("Use port 80 or a port above 1023 for HTTP.".into());
+            }
+            if p.https && p.https_port != 443 && p.https_port < 1024 {
+                return Err("Use port 443 or a port above 1023 for HTTPS.".into());
+            }
+            if p.mail && p.mail_port < 1024 {
+                return Err("Use a port above 1023 for the mail tester.".into());
+            }
+            // Only the selected project runs. All projects may share 80 / 443.
+            let mut ports = std::collections::HashSet::from([s.mysql_port, s.postgres_port]);
+            for port in [
+                Some(p.port),
+                p.https.then_some(p.https_port),
+                p.mail.then_some(p.mail_port),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if !ports.insert(port) {
+                    return Err(format!("Port {port} is used twice. Choose separate ports for this project's services."));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn alternative(&self) -> Option<u16> {
+        let start = self.current().port;
+        let s = &self.settings;
+        let p = self.current();
+        let next = if start == 80 {
+            8080
+        } else {
+            start.saturating_add(1)
+        };
+        (next..=65535).chain(1024..next).find(|&port| {
+            port != s.mysql_port
+                && port != s.postgres_port
+                && !(p.mail && port == p.mail_port)
+                && !(p.https && port == p.https_port)
+                && free(port)
+        })
+    }
+}
+
+// Only managed packs and explicit overrides are used on Windows. On Unix,
+// packages installed by the system's package manager can also be selected.
+fn discover(home: &Path, variable: &str, group: &str, names: &[&str]) -> String {
+    if let Some(path) = env::var_os(variable) {
+        let p = PathBuf::from(path);
+        if p.is_absolute() && p.is_file() {
+            return portable_path(&p);
+        }
+    }
+    #[allow(unused_mut)]
+    let mut folders = vec![home.join("runtimes").join(group)];
+    #[cfg(unix)]
+    {
+        if group == "postgresql" {
+            folders.push("/usr/lib/postgresql".into());
+            folders.push("/Library/PostgreSQL".into());
+        }
+        if group == "mysql" {
+            folders.push("/usr/local/mysql".into())
+        }
+    }
+    let mut paths = vec![];
+    for parent in folders {
+        let mut children = fs::read_dir(&parent)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect::<Vec<_>>();
+        children.sort_by_cached_key(|p| {
+            p.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .split(|c: char| !c.is_ascii_digit())
+                .filter_map(|n| n.parse::<u32>().ok())
+                .take(3)
+                .collect::<Vec<_>>()
+        });
+        for p in std::iter::once(parent).chain(children.into_iter().rev()) {
+            paths.extend([p.join("bin"), p.join("sbin"), p]);
+        }
+    }
+    #[cfg(unix)]
+    for prefix in ["/opt/homebrew", "/usr/local", "/usr"] {
+        paths.push(Path::new(prefix).join("bin"));
+        paths.push(Path::new(prefix).join("sbin"));
+        for pkg in [
+            "httpd",
+            "php",
+            "postgresql",
+            "postgresql@19",
+            "postgresql@18",
+            "postgresql@17",
+            "postgresql@16",
+            "mysql",
+            "mysql@8.4",
+        ] {
+            let opt = Path::new(prefix).join("opt").join(pkg);
+            paths.extend([opt.join("bin"), opt.join("sbin")]);
+        }
+    }
+    for dir in paths.into_iter().filter(|p| p.is_absolute()) {
+        for name in names {
+            let binary = dir.join(format!("{name}{}", env::consts::EXE_SUFFIX));
+            if binary.is_file() {
+                return portable_path(&binary);
+            }
+        }
+    }
+    String::new()
+}
+
+impl Settings {
+    fn detect(home: &Path) -> Self {
+        Self {
+            httpd: discover(home, "LITEAMP_HTTPD", "apache", &["httpd", "apache2"]),
+            php: discover(home, "LITEAMP_PHP", "php", &["php"]),
+            fpm: if cfg!(windows) {
+                String::new()
+            } else {
+                discover(
+                    home,
+                    "LITEAMP_FPM",
+                    "php",
+                    &[
+                        "php-fpm",
+                        "php-fpm8.6",
+                        "php-fpm8.5",
+                        "php-fpm8.4",
+                        "php-fpm8.3",
+                        "php-fpm8.2",
+                    ],
+                )
+            },
+            mysqld: discover(home, "LITEAMP_MYSQLD", "mysql", &["mysqld"]),
+            postgres: discover(home, "LITEAMP_POSTGRES", "postgresql", &["postgres"]),
+            ..Self::default()
+        }
+    }
+
+    pub fn validate_paths(&self) -> Result<(), String> {
+        for (label, file) in [
+            ("Apache", &self.httpd),
+            ("PHP", &self.php),
+            ("PHP-FPM", &self.fpm),
+            ("MySQL", &self.mysqld),
+            ("PostgreSQL", &self.postgres),
+        ] {
+            let p = Path::new(file);
+            if !file.is_empty()
+                && (!p.is_absolute() || !p.is_file() || file.chars().any(char::is_control))
+            {
+                return Err(format!(
+                    "Select an absolute path to the {label} executable, or clear the field."
+                ));
+            }
+        }
+        Ok(())
+    }
+}
