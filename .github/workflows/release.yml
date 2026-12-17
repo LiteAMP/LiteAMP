@@ -74,13 +74,16 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
+      - name: Install the locked Tauri signing CLI
+        run: npm ci --ignore-scripts --no-audit --no-fund
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: liteamp-*
           path: release-output
           merge-multiple: true
-      - name: Verify installers and draft the GitHub release
+      - name: Verify installers, sign updates and draft the GitHub release
         env:
+          LITEAMP_UPDATER_PRIVATE_KEY: ${{ secrets.LITEAMP_UPDATER_PRIVATE_KEY }}
           LITEAMP_CREATE_DRAFT: ${{ inputs.create_draft }}
           LITEAMP_RELEASE_TAG: ${{ needs.plan.outputs.tag }}
           GH_TOKEN: ${{ github.token }}

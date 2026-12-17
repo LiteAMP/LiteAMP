@@ -3,7 +3,37 @@ import { listen } from '@tauri-apps/api/event'
 
 export type ServiceId = 'apache' | 'php' | 'mysql' | 'postgresql'
 export type TemplateId = 'wordpress' | 'joomla' | 'php'
+export type PhpRuntime = { php: string; fpm: string }
+export type PhpVersion = PhpRuntime & { version: string }
+export type XdebugOptions = {
+  enabled: boolean
+  port: number
+  start: 'trigger' | 'yes'
+  path: string | null
+}
+export type PhpExtension = { name: string; enabled: boolean; defaultEnabled: boolean; builtIn: boolean }
+export type PhpExtensions = {
+  version: string
+  extensions: PhpExtension[]
+  xdebug: XdebugOptions
+  xdebugPath: string | null
+  xdebugAvailable: string | null
+  runningSites: string[]
+  sites: string[]
+  extensionDir: string
+}
+export const phpExtensions = (runtime: PhpRuntime) =>
+  invoke<PhpExtensions>('php_extensions', { runtime })
+export const savePhpExtensions = (runtime: PhpRuntime, enabled: string[], xdebug: XdebugOptions) =>
+  invoke<PhpExtensions>('save_php_extensions', { runtime, enabled, xdebug })
+export const installXdebug = (runtime: PhpRuntime) => invoke<PhpExtensions>('install_xdebug', { runtime })
+export const chooseXdebug = () => invoke<string | null>('choose_xdebug')
+export const testXdebug = (port: number) => invoke<boolean>('test_xdebug', { port })
+export type RunningProject = { id: string; web: boolean; mysql: boolean; postgresql: boolean }
 export type Project = {
+  phpRuntime?: PhpRuntime | null
+  mysqlPort?: number | null
+  postgresPort?: number | null
   template?: TemplateId | null
   adminUser?: string
   id: string
@@ -39,8 +69,8 @@ export type TemplateProgress = {
 }
 export const templateCatalog = () => invoke<TemplateCatalog>('template_catalog')
 export const chooseParent = () => invoke<string | null>('choose_parent')
-export const createTemplate = (request: CreateTemplate, stopFirst: boolean) =>
-  invoke<Snapshot>('create_template', { request, stopFirst })
+export const createTemplate = (request: CreateTemplate) =>
+  invoke<Snapshot>('create_template', { request })
 export const subscribeTemplate = (callback: (event: TemplateProgress) => void) =>
   listen<TemplateProgress>('template-progress', (event) => callback(event.payload))
 export const cancelTemplate = () => invoke<void>('cancel_template')
@@ -100,6 +130,13 @@ export const setStartup = (enabled: boolean) => invoke<boolean>('set_startup', {
 export type LaunchPreferences = { startServices: boolean; startInTray: boolean; closeToTray: boolean }
 export const saveLaunch = (launch: LaunchPreferences) => invoke<Snapshot>('save_launch', { launch })
 export type AppInfo = { version: string; arch: string; repository: string }
+export type AppUpdate = { version: string; size: number }
+export type UpdateProgress = { phase: 'download' | 'verify' | 'install'; received: number; total: number }
+export const checkAppUpdate = () => invoke<AppUpdate | null>('check_app_update')
+export const installAppUpdate = (version: string) => invoke<void>('install_app_update', { version })
+export const cancelAppUpdate = () => invoke<void>('cancel_app_update')
+export const subscribeAppUpdate = (callback: (event: UpdateProgress) => void) =>
+  listen<UpdateProgress>('update-progress', (event) => callback(event.payload))
 export const appInfo = () => invoke<AppInfo>('app_info')
 export const openRepository = () => invoke<void>('open_repository')
 export const revealLog = (id: ServiceId) => invoke<void>('reveal_log', { id })
@@ -112,6 +149,8 @@ export type Service = {
   issue: string | null
 }
 export type Snapshot = {
+  runningProjects: RunningProject[]
+  phpVersions: PhpVersion[]
   launch: LaunchPreferences
   launchError: string | null
   projects: Project[]
@@ -137,6 +176,7 @@ export type Credentials = {
 type Destination = 'overview' | 'logs' | 'settings' | 'mail' | SettingsSection
 export type Notice = 'changed' | 'close' | 'busy' | Destination
 export type RuntimePackage = {
+  phpReleases?: { version: string; size: number; installed: boolean }[]
   id: ServiceId
   installed: string | null
   version: string
@@ -146,7 +186,7 @@ export type RuntimePackage = {
   checkError?: string | null
 }
 export const runtimePackages = (check: boolean) => invoke<RuntimePackage[]>('runtime_packages', { check })
-export const installPackage = (id: ServiceId) => invoke<Snapshot>('install_package', { id })
+export const installPackage = (id: ServiceId, version?: string) => invoke<Snapshot>('install_package', { id, version })
 export type DownloadProgress = {
   id: ServiceId
   phase: 'download' | 'verify' | 'extract'
@@ -162,11 +202,12 @@ export const saveProject = (project: Project) => invoke<Snapshot>('save_project'
 export const removeProject = (id: string) => invoke<Snapshot>('remove_project', { id })
 export const selectProject = (id: string) => invoke<Snapshot>('select_project', { id })
 export const saveSettings = (settings: Settings) => invoke<Snapshot>('save_settings', { settings })
-export const control = (action: 'start' | 'stop' | 'restart', service?: ServiceId, port?: number) =>
-  invoke<Snapshot>('control', { action, service, port })
+export const control = (action: 'start' | 'stop' | 'restart', service?: ServiceId, port?: number, projectId?: string) =>
+  invoke<Snapshot>('control', { action, service, port, projectId })
+export const stopAll = () => invoke<Snapshot>('stop_all')
 export const chooseRoot = () => invoke<string | null>('choose_root')
 export const chooseBinary = () => invoke<string | null>('choose_binary')
-export const openSite = () => invoke<void>('open_site')
+export const openSite = (projectId?: string) => invoke<void>('open_site', { projectId })
 export type SecurityInfo = {
   trusted: boolean
   fingerprint: string
@@ -194,6 +235,29 @@ export const mailRead = (id: string) => invoke<MailMessage>('mail_read', { id })
 export const mailDelete = (projectId: string, id?: string) =>
   invoke<MailSummary[]>('mail_delete', { projectId, id })
 export const terminal = () => invoke<void>('terminal')
+export type ComposerStatus = {
+  installed: string | null
+  latest: string | null
+  issue: string | null
+  directory: string
+  manifest: boolean
+  locked: boolean
+  php: string
+  version: string
+  phpIssue: string | null
+}
+export type ComposerEvent =
+  | { kind: 'download'; received: number; total: number }
+  | { kind: 'output'; text: string }
+export const composerStatus = (projectId: string, check = false) =>
+  invoke<ComposerStatus>('composer_status', { projectId, check })
+export const installComposer = () => invoke<string>('install_composer')
+export const runComposer = (projectId: string, command: string) =>
+  invoke<number>('run_composer', { projectId, command })
+export const composerTerminal = (projectId: string) => invoke<void>('composer_terminal', { projectId })
+export const cancelComposer = () => invoke<void>('cancel_composer')
+export const subscribeComposer = (callback: (event: ComposerEvent) => void) =>
+  listen<ComposerEvent>('composer-progress', (event) => callback(event.payload))
 export const credentials = (id: ServiceId) => invoke<Credentials>('credentials', { id })
 export const hideWindow = () => invoke<void>('hide_window')
 export const quit = () => invoke<void>('quit')

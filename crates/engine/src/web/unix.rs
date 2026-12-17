@@ -43,14 +43,18 @@ impl Pool {
 
 pub(super) fn configure(
     conf: String,
-    fpm: Option<&Path>,
+    config: &WebConfig<'_>,
     work: &Path,
     session_name: &str,
     base: &Path,
-    smtp_port: Option<u16>,
+    plan: Option<&Plan>,
     php_settings: &str,
 ) -> Result<(String, Pool), String> {
-    let fpm = existing(fpm.ok_or("Select a PHP-FPM executable first.")?, "PHP-FPM")?;
+    let fpm = existing(
+        config.fpm.ok_or("Select a PHP-FPM executable first.")?,
+        "PHP-FPM",
+    )?;
+    let smtp_port = config.smtp_port;
     let dir = path(work)?;
     // UDS names are length-limited. A short 0700 private directory also protects
     // the FastCGI listener on systems that ignore Unix socket permissions.
@@ -122,6 +126,13 @@ GracefulShutdownTimeout 5
 "#
     );
     let mut cmd = command(&fpm, work, &work.join("error.log"))?;
+    if let Some(plan) = plan {
+        cmd.env("PHP_INI_SCAN_DIR", "")
+            .arg("-c")
+            .arg(plan.write(work)?);
+    } else {
+        cmd.env("XDEBUG_MODE", "off");
+    }
     // Apply to this FPM instance at startup, before OPcache initializes.
     // All entries come from typed settings and contain no secrets.
     for setting in php_settings.lines() {

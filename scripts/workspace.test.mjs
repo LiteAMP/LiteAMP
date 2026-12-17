@@ -1,0 +1,152 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import {
+  invalidAddress,
+  missingRuntimes,
+  newProject,
+  phpLabel,
+  portConflict,
+  projectPorts,
+  projectStatus,
+  suggestedDatabasePorts,
+  suggestedPorts,
+} from '../src/workspace.ts'
+
+const current = { php: '/bin/php8.5', fpm: '/sbin/php-fpm8.5' }
+const legacy = { php: '/bin/php8.3', fpm: '/sbin/php-fpm8.3' }
+
+function workspace() {
+  return {
+    platform: 'linux',
+    settings: { mysqlPort: 13306, postgresPort: 15432, ...current },
+    phpVersions: [
+      { ...current, version: '8.5' },
+      { ...legacy, version: '8.3' },
+    ],
+    services: ['apache', 'php', 'mysql', 'postgresql'].map((id) => ({ id, missing: false })),
+    runningProjects: [],
+    selected: 'alpha',
+    projects: [],
+    alternative: null,
+  }
+}
+
+function add(snapshot, id) {
+  const p = {
+    ...newProject(snapshot), id, name: id, host: id + '.localhost',
+    mail: true, https: true, mysql: true, postgresql: true,
+  }
+  snapshot.projects.push(p)
+  return p
+}
+
+test('suggestions reserve web, mail and database ports even for stopped sites', () => {
+  const snapshot = workspace()
+  const first = add(snapshot, 'alpha')
+  const second = add(snapshot, 'beta')
+  assert.equal(first.mysqlPort, null)
+  assert.equal(first.postgresPort, null)
+  assert.deepEqual(projectPorts(second, snapshot), {
+    port: 8081, httpsPort: 8444, mailPort: 1026, mysqlPort: 13307, postgresPort: 15433,
+  })
+  assert.deepEqual(suggestedPorts(snapshot, second.id), projectPorts(second, snapshot))
+  assert.deepEqual(projectPorts(add(snapshot, 'gamma'), snapshot), {
+    port: 8082, httpsPort: 8445, mailPort: 1027, mysqlPort: 13308, postgresPort: 15434,
+  })
+})
+
+test('suggestions wrap at 65535 and avoid collisions between different services', () => {
+  const snapshot = workspace()
+  Object.assign(snapshot.settings, { mysqlPort: 65535, postgresPort: 1024 })
+  add(snapshot, 'alpha')
+  const next = add(snapshot, 'beta')
+  for (const site of snapshot.projects) {
+    assert.equal(invalidAddress(site, snapshot), '')
+  }
+  const all = snapshot.projects.flatMap((p) => Object.values(projectPorts(p, snapshot)))
+  assert.equal(new Set(all).size, all.length)
+  assert.match(invalidAddress({ ...next, mysqlPort: next.mailPort }, snapshot), /database/)
+})
+
+test('database suggestions respect unsaved web, mail and retained database ports', () => {
+  const snapshot = workspace()
+  add(snapshot, 'alpha')
+  const site = add(snapshot, 'beta')
+  const draft = { ...site, port: 13307, httpsPort: 13308, mailPort: 13309, postgresPort: 13310 }
+  const both = suggestedDatabasePorts(draft, snapshot)
+  assert.equal(both.mysqlPort, 13310)
+  assert.equal(both.postgresPort, 15433)
+  assert.equal(invalidAddress({ ...draft, ...both }, snapshot), '')
+  assert.equal(suggestedDatabasePorts(draft, snapshot, 'mysql').mysqlPort, 13311)
+  assert.equal(suggestedDatabasePorts({ ...draft, postgresql: false }, snapshot).mysqlPort, 13311)
+  const pgOnly = suggestedDatabasePorts({ ...draft, mysqlPort: 15433 }, snapshot, 'postgresql')
+  assert.equal(pgOnly.postgresPort, 15434)
+})
+
+test('saving a PHP pin does not claim a stopped database or web server port', () => {
+  const snapshot = workspace()
+  const first = add(snapshot, 'alpha')
+  const site = add(snapshot, 'beta')
+  site.mysqlPort = null
+  snapshot.runningProjects.push({ id: first.id, web: true, mysql: true }, { id: site.id, web: true })
+  const edited = { ...site, phpRuntime: legacy }
+  assert.match(portConflict(edited, snapshot), /alpha.*MySQL/)
+  assert.equal(portConflict(edited, snapshot, undefined, site), '')
+  assert.equal(invalidAddress(edited, snapshot, site), '')
+  assert.match(invalidAddress({ ...edited, mailPort: first.mailPort }, snapshot, site), /alpha.*SMTP/)
+  assert.match(invalidAddress(edited, snapshot, { ...site, mysql: false }), /alpha.*MySQL/)
+  assert.match(invalidAddress(edited, snapshot, { ...site, id: '' }), /alpha.*MySQL/)
+  Object.assign(site, { port: first.port, mysqlPort: 13307 })
+  snapshot.runningProjects[1] = { id: site.id, mysql: true }
+  assert.match(portConflict(site, snapshot), /alpha.*HTTP/)
+  assert.equal(invalidAddress({ ...site, phpRuntime: legacy }, snapshot, site), '')
+  assert.match(invalidAddress({ ...site, mysqlPort: null }, snapshot, site), /alpha.*MySQL/)
+})
+
+test('only named sites can share 80 and 443, other active ports are exclusive', () => {
+  const snapshot = workspace()
+  const first = add(snapshot, 'alpha')
+  const second = add(snapshot, 'beta')
+  for (const site of snapshot.projects) Object.assign(site, { port: 80, httpsPort: 443 })
+  snapshot.runningProjects.push({ id: first.id, web: true, mysql: true, postgresql: false })
+  assert.equal(invalidAddress(second, snapshot), '')
+  assert.match(invalidAddress({ ...second, host: '' }, snapshot), /alpha.*80/)
+  assert.match(invalidAddress({ ...second, mailPort: first.mailPort }, snapshot), /alpha.*SMTP/)
+  assert.match(invalidAddress({ ...second, mysqlPort: null }, snapshot), /alpha.*MySQL/)
+  assert.equal(invalidAddress({ ...second, postgresPort: null }, snapshot), '')
+  snapshot.runningProjects.push({ id: second.id, web: true, mysql: true, postgresql: false })
+  assert.match(invalidAddress({ ...second, host: '' }, snapshot), /alpha.*80/)
+  assert.equal(invalidAddress(second, snapshot), '')
+  snapshot.runningProjects = []
+  assert.equal(invalidAddress({ ...second, mysqlPort: null }, snapshot), '')
+})
+
+test('each row keeps its own state and busy indicators while switching', () => {
+  const snapshot = workspace()
+  const first = add(snapshot, 'alpha')
+  const second = add(snapshot, 'beta')
+  const third = add(snapshot, 'gamma')
+  snapshot.runningProjects.push({ id: first.id, web: true }, { id: second.id, mysql: true })
+  snapshot.selected = third.id
+  assert.equal(projectStatus(first, snapshot, null).label, 'Running')
+  assert.equal(projectStatus(second, snapshot, null).label, 'Database only')
+  const pending = { projectId: second.id, title: 'Stopping', services: [] }
+  assert.equal(projectStatus(second, snapshot, pending).label, 'Stopping')
+  assert.equal(projectStatus(first, snapshot, pending).label, 'Running')
+  assert.equal(projectStatus(third, snapshot, pending).label, 'Stopped')
+})
+
+test('project PHP and missing-build checks are independent of the selected site', () => {
+  const snapshot = workspace()
+  const first = add(snapshot, 'alpha')
+  const second = add(snapshot, 'beta')
+  first.phpRuntime = legacy
+  assert.equal(phpLabel(first, snapshot), 'PHP 8.3')
+  assert.equal(phpLabel(second, snapshot), 'PHP 8.5')
+  snapshot.phpVersions.pop()
+  snapshot.services.find(({ id }) => id === 'php').missing = true
+  assert.deepEqual(missingRuntimes(first, snapshot), ['PHP'])
+  assert.deepEqual(missingRuntimes(second, snapshot), [])
+  second.phpRuntime = { ...current, fpm: legacy.fpm }
+  assert.deepEqual(missingRuntimes(second, snapshot), ['PHP'])
+})

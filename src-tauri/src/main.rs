@@ -1,13 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod composer;
 mod startup;
 mod tray;
+mod updates;
 
 use liteamp_engine::{
     mail::{MailMessage, MailSummary},
     suggested_root, write_atomic, Action, Catalog, CreateTemplate, Credentials, LaunchPreferences,
-    Manager as Workspace, Project, RuntimePackage, SecurityInfo, ServiceId, Settings, Snapshot,
-    TemplateCatalog,
+    Manager as Workspace, PhpExtensions, PhpRuntime, Project, RuntimePackage, SecurityInfo,
+    ServiceId, Settings, Snapshot, TemplateCatalog, XdebugOptions,
 };
 use std::{
     sync::{
@@ -46,6 +48,8 @@ type Releases = Mutex<Catalog>;
 struct CancelInstall(AtomicBool);
 #[derive(Default)]
 struct CancelTemplate(AtomicBool);
+#[derive(Default)]
+struct ChosenModules(Mutex<std::collections::HashSet<String>>);
 
 async fn worker<T: Send + 'static>(task: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
     tauri::async_runtime::spawn_blocking(task)
@@ -84,6 +88,99 @@ async fn change(
     result
 }
 #[tauri::command]
+async fn php_extensions(app: AppHandle, runtime: PhpRuntime) -> Result<PhpExtensions> {
+    worker(move || with_workspace(&app, |w| w.php_extensions(&runtime))).await
+}
+
+async fn change_modules(
+    app: AppHandle,
+    task: impl FnOnce(&mut Workspace) -> Result<PhpExtensions> + Send + 'static,
+) -> Result<PhpExtensions> {
+    let handle = app.clone();
+    let _ = app.emit("liteamp", "busy");
+    let result = worker(move || with_workspace(&handle, task)).await;
+    let _ = app.emit("liteamp", "changed");
+    result
+}
+
+#[tauri::command]
+async fn install_xdebug(app: AppHandle, runtime: PhpRuntime) -> Result<PhpExtensions> {
+    change_modules(app, move |w| w.install_xdebug(&runtime)).await
+}
+
+#[tauri::command]
+async fn save_php_extensions(
+    app: AppHandle,
+    runtime: PhpRuntime,
+    enabled: Vec<String>,
+    xdebug: XdebugOptions,
+) -> Result<PhpExtensions> {
+    let handle = app.clone();
+    change_modules(app, move |w| {
+        if let Some(path) = xdebug.path.as_deref() {
+            if w.saved_xdebug_path(&runtime) != Some(path)
+                && !handle
+                    .state::<ChosenModules>()
+                    .0
+                    .lock()
+                    .is_ok_and(|paths| paths.contains(path))
+            {
+                return Err("Select a trusted Xdebug module using Browse.".into());
+            }
+        }
+        w.save_php_extensions(&runtime, enabled, xdebug)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn choose_xdebug(window: WebviewWindow) -> Result<Option<String>> {
+    worker(move || {
+        let suffix = if cfg!(windows) { "dll" } else { "so" };
+        let Some(p) = window
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .set_title("Select a trusted Xdebug module")
+            .add_filter("Xdebug", &[suffix])
+            .blocking_pick_file()
+        else {
+            return Ok(None);
+        };
+        let path = p.into_path().map_err(|e| e.to_string())?;
+        if !path.is_absolute()
+            || !path.is_file()
+            || !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case(suffix))
+        {
+            return Err(format!("Choose an Xdebug .{suffix} file."));
+        }
+        let path = path.to_string_lossy().into_owned();
+        window
+            .state::<ChosenModules>()
+            .0
+            .lock()
+            .map_err(|_| "Cannot remember this selection.")?
+            .insert(path.clone());
+        Ok(Some(path))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn test_xdebug(port: u16) -> Result<bool> {
+    if port < 1024 {
+        return Err("Choose an IDE port from 1024 to 65535.".into());
+    }
+    worker(move || {
+        let address = (std::net::Ipv4Addr::LOCALHOST, port).into();
+        Ok(std::net::TcpStream::connect_timeout(&address, Duration::from_millis(650)).is_ok())
+    })
+    .await
+}
+
+#[tauri::command]
 async fn snapshot(app: AppHandle) -> Result<Snapshot> {
     worker(move || with_workspace(&app, |w| Ok(w.snapshot()))).await
 }
@@ -93,8 +190,17 @@ async fn control(
     action: Action,
     service: Option<ServiceId>,
     port: Option<u16>,
+    project_id: Option<String>,
 ) -> Result<Snapshot> {
-    change(app, move |w| w.control(action, service, port)).await
+    change(app, move |w| match project_id {
+        Some(id) => w.control_project(&id, action, service, port),
+        None => w.control(action, service, port),
+    })
+    .await
+}
+#[tauri::command]
+async fn stop_all(app: AppHandle) -> Result<Snapshot> {
+    change(app, |w| w.stop_all()).await
 }
 #[tauri::command]
 async fn save_project(app: AppHandle, project: Project) -> Result<Snapshot> {
@@ -180,13 +286,17 @@ async fn runtime_packages(app: AppHandle, check: bool) -> Result<Vec<RuntimePack
     .await
 }
 #[tauri::command]
-async fn install_package(app: AppHandle, id: ServiceId) -> Result<Snapshot> {
+async fn install_package(
+    app: AppHandle,
+    id: ServiceId,
+    version: Option<String>,
+) -> Result<Snapshot> {
     let list = catalog(&app)?;
     app.state::<CancelInstall>()
         .0
         .store(false, Ordering::Release);
     change(app.clone(), move |w| {
-        w.install_with_progress(&list, id, &|p| {
+        w.install_version_with_progress(&list, id, version.as_deref(), &|p| {
             let _ = app.emit("runtime-progress", p);
             !app.state::<CancelInstall>().0.load(Ordering::Acquire)
         })
@@ -223,16 +333,12 @@ async fn choose_parent(window: WebviewWindow) -> Result<Option<String>> {
     .await
 }
 #[tauri::command]
-async fn create_template(
-    app: AppHandle,
-    request: CreateTemplate,
-    stop_first: bool,
-) -> Result<Snapshot> {
+async fn create_template(app: AppHandle, request: CreateTemplate) -> Result<Snapshot> {
     app.state::<CancelTemplate>()
         .0
         .store(false, Ordering::Release);
     change(app.clone(), move |w| {
-        w.create_template(request, stop_first, &|ev| {
+        w.create_template(request, &|ev| {
             let _ = app.emit("template-progress", ev);
             !app.state::<CancelTemplate>().0.load(Ordering::Acquire)
         })
@@ -256,9 +362,12 @@ async fn open_admin(app: AppHandle) -> Result<()> {
     .await
 }
 #[tauri::command]
-async fn open_site(app: AppHandle) -> Result<()> {
+async fn open_site(app: AppHandle, project_id: Option<String>) -> Result<()> {
     worker(move || {
-        let url = with_workspace(&app, |w| w.url())?;
+        let url = with_workspace(&app, |w| match project_id {
+            Some(id) => w.project_url(&id),
+            None => w.url(),
+        })?;
         app.opener()
             .open_url(url, None::<&str>)
             .map_err(|e| e.to_string())
@@ -399,14 +508,16 @@ async fn quit(app: AppHandle) -> Result<()> {
     if state.quitting.swap(true, Ordering::AcqRel) {
         return Ok(());
     }
+    app.state::<updates::Session>().cancel();
     let handle = app.clone();
     let stopped = worker(move || {
+        handle.state::<composer::Jobs>().stop(true);
         let state = handle.state::<Engine>();
         if let Ok(engine) = state.ready.wait() {
             engine
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .control(Action::Stop, None, None)?;
+                .stop_all()?;
         }
         Ok(())
     })
@@ -458,6 +569,8 @@ fn main() {
         _ => {}
     }
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(updates::Session::default())
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             let _ = tray::dashboard(app, "overview");
         }))
@@ -486,6 +599,8 @@ fn main() {
             app.manage(Releases::default());
             app.manage(CancelInstall::default());
             app.manage(CancelTemplate::default());
+            app.manage(ChosenModules::default());
+            app.manage(composer::Jobs::default());
             startup::open_workspace(app.handle(), workspace)?;
             let handle = app.handle().clone();
             std::thread::spawn(move || loop {
@@ -533,7 +648,21 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             snapshot,
+            updates::check_app_update,
+            updates::install_app_update,
+            updates::cancel_app_update,
+            composer::composer_status,
+            composer::install_composer,
+            composer::run_composer,
+            composer::cancel_composer,
+            composer::composer_terminal,
+            php_extensions,
+            install_xdebug,
+            save_php_extensions,
+            choose_xdebug,
+            test_xdebug,
             control,
+            stop_all,
             save_project,
             remove_project,
             select_project,

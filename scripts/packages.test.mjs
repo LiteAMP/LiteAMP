@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { releaseInfo, stage, verify } from './packages.mjs'
 import { createDraft } from './draft.mjs'
 
@@ -20,12 +20,13 @@ function scratch(t) {
 function fixtures(t, info) {
   const root = scratch(t)
   const files = []
-  const targets = {
-    'win32-x64': 'windows-x64-setup.exe',
-    'linux-x64': 'linux-amd64.deb',
-    'darwin-arm64': 'macos-arm64.dmg',
-  }
-  for (const [target, suffix] of Object.entries(targets)) {
+  const targets = [
+    ['win32-x64', 'windows-x64-setup.exe'],
+    ['linux-x64', 'linux-amd64.deb'],
+    ['darwin-arm64', 'macos-arm64.dmg'],
+    ['darwin-arm64', 'macos-arm64.app.tar.gz'],
+  ]
+  for (const [target, suffix] of targets) {
     const dir = join(root, info.version, target)
     mkdirSync(dir, { recursive: true })
     const name = 'LiteAMP-' + info.version + '-' + suffix
@@ -35,6 +36,40 @@ function fixtures(t, info) {
     files.push(file)
   }
   return { root, files }
+}
+
+// Synthetic packets only. These tests run before npm ci and never open
+// a real signing key or execute the Tauri CLI.
+function packet(size, id) {
+  return Buffer.concat([Buffer.from(size === 42 ? 'Ed' : 'ED'), Buffer.alloc(8, id), Buffer.alloc(size - 10)]).toString('base64')
+}
+
+function fakeSigner(info, { id = 1, version = info.version } = {}) {
+  const signatures = new Map()
+  return {
+    signatures,
+    privateKey: '  fake\r\nkey  ',
+    publicKey: Buffer.from('untrusted comment: test\r\n' + packet(42, 1) + '\r\n').toString('base64'),
+    run(node, [cli, ...args], options) {
+      const path = args.at(-1)
+      const name = basename(path)
+      assert.equal(node, process.execPath)
+      assert.match(cli, /tauri\.js$/)
+      assert.deepEqual(args, ['signer', 'sign', '--app-version', info.version, path])
+      assert.equal(options.stdio, 'ignore')
+      assert.equal(options.env.TAURI_SIGNING_PRIVATE_KEY, 'fakekey')
+      assert.equal(options.env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD, '')
+      assert.ok(!('GH_TOKEN' in options.env))
+      const data = [
+        'untrusted comment: fixture', packet(74, id),
+        'trusted comment: timestamp:123\tfile:' + name + '\tversion:' + version,
+        Buffer.alloc(64).toString('base64'), '',
+      ]
+      const signature = Buffer.from(data.join('\n')).toString('base64')
+      signatures.set(name, signature)
+      writeFileSync(path + '.sig', signature + '\r\n')
+    },
+  }
 }
 
 test('an exact tag is required, with no channel or version substitution', () => {
@@ -59,12 +94,39 @@ test('staging ignores stale builds and creates a reproducible sidecar', t => {
   assert.match(result.sum, /^[0-9a-f]{64}  LiteAMP-1\.0\.0-beta\.1-windows-x64-setup\.exe\n$/)
 })
 
-test('only the three verified assets and their combined manifest reach a draft', t => {
+test('macOS stages the DMG and a single-root app archive with executable and no metadata', t => {
+  const root = scratch(t)
+  const source = join(root, 'dmg', 'LiteAMP_' + beta.version + '_aarch64.dmg')
+  mkdirSync(join(root, 'dmg'))
+  writeFileSync(source, 'disk image')
+  const app = join(root, 'macos', 'LiteAMP.app', 'Contents')
+  mkdirSync(join(app, 'MacOS'), { recursive: true })
+  writeFileSync(join(app, 'Info.plist'), 'info')
+  writeFileSync(join(app, '._junk'), 'x')
+  writeFileSync(join(app, '.DS_Store'), 'x')
+  const verifyImage = (cmd, args) => {
+    assert.equal(cmd, 'hdiutil')
+    assert.deepEqual(args, ['verify', source])
+  }
+  const build = () => stage(beta, 'darwin-arm64', root, root, verifyImage)
+  assert.throws(build, /Missing LiteAMP.app executable/)
+  writeFileSync(join(app, 'MacOS', 'liteamp'), 'binary', { mode: 0o755 })
+  const { path } = build()
+  assert.equal(readFileSync(path, 'utf8'), 'disk image')
+  const archive = path.replace(/\.dmg$/, '.app.tar.gz')
+  const entries = execFileSync('tar', ['-tzf', archive], { encoding: 'utf8' }).trim().split(/\r?\n/)
+  assert.ok(entries.includes('LiteAMP.app/Contents/MacOS/liteamp'))
+  assert.ok(entries.every(name => name.startsWith('LiteAMP.app/') && !name.match(/\._junk|\.DS_Store/)))
+  assert.ok(readFileSync(archive + '.sha256', 'utf8').startsWith(createHash('sha256').update(readFileSync(archive)).digest('hex')))
+})
+
+test('only the four verified assets, their checksums and the signed update feed reach a draft', t => {
   for (const info of [beta, stable]) {
     const { root, files } = fixtures(t, info)
     writeFileSync(join(root, 'not-an-installer.txt'), 'ignore me')
     const calls = []
-    createDraft(info, root, args => { calls.push(args); return '' })
+    const signer = fakeSigner(info)
+    createDraft(info, root, args => { calls.push(args); return '' }, signer)
     assert.equal(calls.length, 2)
     const args = calls[1]
     assert.deepEqual(args.slice(0, 3), ['release', 'create', info.tag])
@@ -72,11 +134,36 @@ test('only the three verified assets and their combined manifest reach a draft',
     assert.equal(args.includes('--prerelease'), info.prerelease)
     assert.equal(args.includes('--latest=false'), info.prerelease)
     const manifest = join(root, info.version, 'SHA256SUMS')
-    assert.deepEqual(args.slice(-4).sort(), [...files, manifest].sort())
+    const latest = join(root, info.version, 'latest.json')
+    assert.deepEqual(args.slice(-6).sort(), [...files, manifest, latest].sort())
+    assert.ok(!args.some(arg => arg.includes('fakekey') || arg.endsWith('.sig')))
     const sums = readFileSync(manifest, 'utf8').trim().split('\n')
-    assert.equal(sums.length, 3)
+    assert.equal(sums.length, 4)
     assert.ok(sums.every(line => /^[0-9a-f]{64}  LiteAMP-[\w.-]+$/.test(line)))
+    const feed = JSON.parse(readFileSync(latest, 'utf8'))
+    assert.equal(feed.version, info.version)
+    assert.equal(signer.signatures.size, 3)
+    assert.equal(Object.keys(feed.platforms).length, 3)
+    for (const [platform, file] of [['windows-x86_64', files[0]], ['linux-x86_64', files[1]], ['darwin-aarch64', files[3]]]) {
+      const name = basename(file)
+      assert.ok(signer.signatures.has(name))
+      assert.deepEqual(feed.platforms[platform], {
+        signature: signer.signatures.get(name),
+        url: 'https://github.com/LiteAMP/LiteAMP/releases/download/' + info.tag + '/' + name,
+      })
+    }
   }
+})
+
+test('missing key, mismatched key, wrong signed version and signer errors block uploads', t => {
+  const { root } = fixtures(t, beta)
+  const gh = args => { assert.equal(args[0], 'api'); return '' }
+  const draft = signer => createDraft(beta, root, gh, signer)
+  assert.throws(() => draft({ privateKey: ' \r\n' }), /LITEAMP_UPDATER_PRIVATE_KEY/)
+  assert.throws(() => draft(fakeSigner(beta, { id: 2 })), /differs from the public key/)
+  assert.throws(() => draft(fakeSigner(beta, { version: '9.0.0' })), /signed filename or version/)
+  const bad = { ...fakeSigner(beta), run() { throw new Error('fakekey') } }
+  assert.throws(() => draft(bad), error => error.message.includes('could not sign') && !error.message.includes('fakekey'))
 })
 
 test('missing, empty, changed or incorrectly named downloads never reach GitHub', t => {
@@ -87,7 +174,7 @@ test('missing, empty, changed or incorrectly named downloads never reach GitHub'
     file => writeFileSync(file + '.sha256', 'wrong'),
   ]) {
     const { root, files } = fixtures(t, beta)
-    change(files[1])
+    change(files[3])
     let calls = 0
     assert.throws(() => createDraft(beta, root, () => { calls++; return '' }))
     assert.equal(calls, 0)

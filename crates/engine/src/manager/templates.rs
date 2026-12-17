@@ -1,12 +1,7 @@
 //! Project provisioning is serialized with service management. Only a fully
 //! configured site becomes visible in projects.json or gets an HTTP listener.
 use super::{Action, Manager, ServiceId};
-use crate::{
-    config::{free, private_dir},
-    db::Engine,
-    packages::download_file,
-    vault, Project,
-};
+use crate::{config::private_dir, db::Engine, packages::download_file, vault, Project};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -318,23 +313,30 @@ impl Template {
     }
 }
 
-fn php_command(php: &str) -> Result<Command, String> {
+fn php_command(php: &str, ini: Option<&Path>) -> Result<Command, String> {
     let binary = Path::new(php);
     if !binary.is_absolute() || !binary.is_file() {
         return Err("Choose the PHP executable in Settings.".into());
     }
     let mut cmd = Command::new(binary);
-    cmd.env_remove("PHPRC").env_remove("PHP_INI_SCAN_DIR");
+    // Provisioning uses the same extensions as the site, never the IDE.
+    crate::extensions::isolated(&mut cmd).env("XDEBUG_MODE", "off");
+    if let Some(ini) = ini {
+        cmd.env("PHP_INI_SCAN_DIR", "").arg("-c").arg(ini);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let php_dir = binary.parent().ok_or("Invalid PHP path.")?;
-        let ext = php_dir.join("ext");
-        cmd.creation_flags(0x08000000)
-            .args(["-n", "-d"])
-            .arg(format!("extension_dir={}", ext.display()));
-        for extension in crate::web::extension_ini(&ext).lines() {
-            cmd.arg("-d").arg(extension);
+        crate::php_versions::check_legacy_runtime(binary.parent().ok_or("Invalid PHP path.")?)?;
+        cmd.creation_flags(0x08000000);
+        if ini.is_none() {
+            let php_dir = binary.parent().ok_or("Invalid PHP path.")?;
+            let ext = php_dir.join("ext");
+            cmd.args(["-n", "-d"])
+                .arg(format!("extension_dir={}", ext.display()));
+            for extension in crate::web::extension_ini(&ext).lines() {
+                cmd.arg("-d").arg(extension);
+            }
         }
     }
     for option in [
@@ -352,8 +354,8 @@ fn php_command(php: &str) -> Result<Command, String> {
     Ok(cmd)
 }
 
-fn preflight(php: &str, kind: TemplateId) -> Result<(), String> {
-    let mut cmd = php_command(php)?;
+fn preflight(php: &str, ini: Option<&Path>, kind: TemplateId) -> Result<(), String> {
+    let mut cmd = php_command(php, ini)?;
     let (check,need)=match kind{
         Joomla=>("PHP_VERSION_ID >= 80300 && extension_loaded('mysqli') && extension_loaded('mbstring') && extension_loaded('xml') && extension_loaded('SimpleXML') && extension_loaded('zlib')","Joomla requires PHP 8.3+ with MySQLi, mbstring, XML, SimpleXML and zlib."),
         Wordpress=>("PHP_VERSION_ID >= 70400 && extension_loaded('mysqli') && extension_loaded('json')","WordPress requires PHP 7.4+ with MySQLi and JSON."),
@@ -373,6 +375,7 @@ fn preflight(php: &str, kind: TemplateId) -> Result<(), String> {
 fn bootstrap(
     request: &CreateTemplate,
     php: &str,
+    ini: Option<&Path>,
     site: &Project,
     db: &crate::Credentials,
     work: &Path,
@@ -395,7 +398,7 @@ fn bootstrap(
     });
     // Secrets travel through an anonymous pipe, never the process arguments,
     // environment, installer file, activity log, or browser URL.
-    let mut child = php_command(php)?
+    let mut child = php_command(php, ini)?
         .arg(&script)
         .current_dir(&site.root)
         .stdin(Stdio::piped())
@@ -492,12 +495,8 @@ impl Manager {
     pub fn create_template(
         &mut self,
         request: CreateTemplate,
-        stop_first: bool,
         notify: Notify<'_>,
     ) -> Result<(), String> {
-        if !stop_first {
-            self.require_stopped()?;
-        }
         request.validate()?;
         let parent = self.validate_destination(&request)?;
         let template = request.template.template();
@@ -523,7 +522,10 @@ impl Manager {
         cfg.projects.push(p.clone());
         cfg.selected = p.id.clone();
         cfg.validate()?;
-        let settings = &cfg.settings;
+        if let Some(runtime) = &p.php_runtime {
+            runtime.validate()?;
+        }
+        let settings = p.settings(&cfg.settings);
         for (name, file, needed) in [
             ("Apache", &settings.httpd, true),
             ("PHP", &settings.php, true),
@@ -543,7 +545,7 @@ impl Manager {
                 ("Mail", p.mail_port, p.mail),
                 ("MySQL", settings.mysql_port, cms),
             ] {
-                if used && !free(port) {
+                if used && !self.router.available(port, &p.host) {
                     return Err(format!(
                         "{name} port {port} is busy or restricted. Choose another port."
                     ));
@@ -551,10 +553,19 @@ impl Manager {
             }
             Ok::<(), String>(())
         };
-        if !self.running() {
-            check_ports()?;
-        }
-        preflight(&settings.php, template.id)?;
+        check_ports()?;
+        let plan = cfg.extension_plan(&self.home, &settings)?;
+        let temporary = plan
+            .as_ref()
+            .map(|_| tempfile::tempdir_in(&self.home))
+            .transpose()
+            .map_err(err)?;
+        let ini = plan
+            .as_ref()
+            .zip(temporary.as_ref())
+            .map(|(p, tmp)| p.write(tmp.path()))
+            .transpose()?;
+        preflight(&settings.php, ini.as_deref(), template.id)?;
         let archive = if cms {
             Some(template.archive(&self.home, notify)?)
         } else {
@@ -601,13 +612,8 @@ impl Manager {
             None
         };
 
-        // Keep the current site running until validation, download and
-        // unpacking have succeeded and the user has agreed to switch sites.
-        if self.running() {
-            self.control(Action::Stop, None, None)?;
-            self.require_stopped()?;
-            check_ports()?;
-        }
+        // A download can take time. Recheck without stopping unrelated sites.
+        check_ports()?;
         // Temporarily select the new config under the workspace mutex. The
         // database and HTTP stack reuse the normal lifecycle and port checks.
         let original = std::mem::replace(&mut self.cfg, cfg);
@@ -617,7 +623,14 @@ impl Manager {
                 self.control(Action::Start, Some(ServiceId::Mysql), None)?;
                 let db = self.credentials(ServiceId::Mysql)?;
                 report(notify, "configure", 0, 0)?;
-                bootstrap(&request, &self.cfg.settings.php, &p, &db, work.path())?;
+                bootstrap(
+                    &request,
+                    &settings.php,
+                    ini.as_deref(),
+                    &p,
+                    &db,
+                    work.path(),
+                )?;
             }
             report(notify, "start", 0, 0)?;
             self.control(Action::Start, None, None)?;
@@ -626,9 +639,7 @@ impl Manager {
 
         if let Err(e) = result {
             let stopped = self.control(Action::Stop, None, None);
-            self.web = None;
-            self.smtp = None;
-            self.mysql = None;
+            self.stacks.remove(&p.id);
             self.cfg = original;
             self.logs.remove(&p.id);
             self.inboxes.retain(|(id, _)| id != &p.id);
@@ -713,7 +724,7 @@ mod tests {
         fs::write(path.join("index.php"), b"my site").unwrap();
         let before = w.cfg.selected.clone();
         assert!(w
-            .create_template(r, false, &|_| panic!("unexpected deployment"))
+            .create_template(r, &|_| panic!("unexpected deployment"))
             .unwrap_err()
             .contains("already exists"));
         assert_eq!(w.cfg.selected, before);
@@ -785,7 +796,7 @@ mod tests {
         w.cfg.settings.php = binary.clone();
         w.cfg.settings.fpm = binary;
         assert!(w
-            .create_template(r, false, &|p| p.phase != "start")
+            .create_template(r, &|p| p.phase != "start")
             .unwrap_err()
             .contains("cancelled"));
         assert!(!path.exists());
@@ -891,7 +902,7 @@ mod tests {
         let parent = r.parent.clone();
         let mut phases = std::collections::BTreeSet::new();
         let observed = std::cell::RefCell::new(&mut phases);
-        w.create_template(r, false, &|ev| {
+        w.create_template(r, &|ev| {
             if observed.borrow_mut().insert(ev.phase) {
                 eprintln!("{id:?} {}", ev.phase)
             }
@@ -947,7 +958,7 @@ mod tests {
             let (_, _, mut next) = fresh(Php);
             next.parent = parent.clone();
             next.folder = "local-demo".into();
-            assert!(w.create_template(next, true, &|_| true).is_err());
+            assert!(w.create_template(next, &|_| true).is_err());
             assert_eq!(w.url().unwrap(), p.address());
             assert!(get(&p, "/").contains("Local demo"));
         }

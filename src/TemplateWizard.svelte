@@ -17,10 +17,13 @@
     invalidAddress,
     localDomain,
     missingRuntimes,
+    phpLabel,
     siteUrl,
     templateNames,
   } from './workspace'
   import Icon from './Icon.svelte'
+  import PhpPicker from './PhpPicker.svelte'
+  import DatabasePorts from './DatabasePorts.svelte'
   import ProjectAddress from './ProjectAddress.svelte'
 
   let {
@@ -43,7 +46,7 @@
     creating: boolean
     disabled: boolean
     error: string
-    create: (request: CreateTemplate, stopFirst: boolean) => Promise<void>
+    create: (request: CreateTemplate) => Promise<void>
     clearError: () => void
     dismiss: () => void
     settings: () => void
@@ -52,8 +55,7 @@
   const cms = $derived(template !== 'php')
   const name = $derived(templateNames[template])
   const entry = $derived(catalog.templates.find((item) => item.id === template))
-  const running = $derived(snapshot.services.some((s) => s.running))
-  let draft = $state(untrack(() => ({ ...project, mysql: cms, postgresql: false, mail: true })))
+  let draft = $state<Project>(untrack(() => ({ ...project, mysql: cms, postgresql: false, mail: true })))
   let parent = $state(untrack(() => catalog.parent))
   let customFolder = $state<string>()
   let automatic = $state(true)
@@ -76,7 +78,8 @@
   const url = $derived(siteUrl({ ...draft, host }))
   const separator = $derived(snapshot.platform === 'windows' ? '\\' : '/')
   const destination = $derived(parent.trim().replace(/[\\/]+$/, '') + separator + folder)
-  const missing = $derived(missingRuntimes(draft, snapshot))
+  // The picker also accepts a trusted custom build outside the installed list.
+  const missing = $derived(missingRuntimes(draft, snapshot).filter((runtime) => runtime !== 'PHP'))
   const blocked = $derived(disabled || choosing || missing.length > 0 || !entry)
   const phaseLabels = {
     download: 'Downloading the release',
@@ -231,7 +234,7 @@
     password = ''
     copied = false
     try {
-      await create(request, running)
+      await create(request)
     } finally {
       request.password = ''
     }
@@ -284,7 +287,7 @@
       {:else if account}
         <div class="box summary">
           <strong class="break">{draft.name}</strong>
-          <span class="meta break">{url} · {name} {entry.version} · MySQL</span>
+          <span class="meta break">{url} · {name} {entry.version} · {phpLabel(draft, snapshot)} · MySQL</span>
         </div>
         <div class="identity">
           <label class="field"
@@ -410,19 +413,12 @@
             >The parent must exist. LiteAMP creates a new folder and won’t overwrite an existing one.</small
           >
         </div>
-        <details bind:open={addressOpen}>
-          <summary>
-            <div class="row">
-              <Icon name="globe" size="sm" />
-              <div class="grow">
-                <span class="ell" title={url}>{url}</span>
-                <small>Domain, ports &amp; HTTPS</small>
-              </div>
-              <Icon name={addressOpen ? 'chevron-down' : 'chevron-right'} size="sm" />
-            </div>
-          </summary>
-          <ProjectAddress {project} bind:draft bind:automatic {snapshot} {disabled} />
-        </details>
+        <PhpPicker bind:draft bind:choosing {snapshot} {disabled} {template} required />
+        <ProjectAddress {project} bind:draft bind:automatic {snapshot} {disabled} bind:open={addressOpen}>
+          {#if cms}
+            <DatabasePorts bind:draft {project} {snapshot} {disabled} expanded />
+          {/if}
+        </ProjectAddress>
         <div class="preferences row wrap">
           <label class="row meta"
             ><input type="checkbox" bind:checked={draft.pinned} {disabled} />Pin to sidebar</label
@@ -443,9 +439,6 @@
       {#if error || failure}
         <div class="field-error break" role="alert">{failure || error}</div>
       {/if}
-      {#if running && (!cms || account)}
-        <small class="note">Creating this site stops the current project first.</small>
-      {/if}
       <div class="dialog-bottom">
         {#if account}
           <button type="button" class="btn back" onclick={() => step(false)} {disabled}>Back</button>
@@ -456,11 +449,9 @@
             ? 'Continue'
             : submitted
               ? 'Retry setup'
-              : running
-                ? 'Stop & create'
-                : cms
-                  ? 'Create site'
-                  : 'Create project'}
+              : cms
+                ? 'Create site'
+                : 'Create project'}
           <Icon name={cms && !account ? 'chevron-right' : 'rocket'} size="sm" />
         </button>
       </div>
@@ -520,34 +511,6 @@
     min-height: 36px;
     font-size: 0.86rem;
     padding: 6px 10px;
-  }
-  details {
-    min-width: 0;
-  }
-  summary {
-    cursor: pointer;
-    list-style: none;
-    padding: 10px 13px;
-    background: var(--subtle);
-    border-radius: 10px;
-    font-size: 0.89rem;
-    font-weight: 570;
-  }
-  summary::-webkit-details-marker {
-    display: none;
-  }
-  summary .row {
-    gap: 12px;
-  }
-  summary span,
-  summary small {
-    display: block;
-  }
-  summary small {
-    font-weight: 430;
-  }
-  summary:hover {
-    color: var(--accent-ink);
   }
   .alert {
     margin-top: 0;

@@ -36,10 +36,25 @@ pub struct RuntimePackage {
     pub note: String,
     #[serde(rename = "checkError")]
     pub check_error: Option<String>,
+    #[serde(rename = "phpReleases", skip_serializing_if = "Vec::is_empty")]
+    pub php_releases: Vec<PhpRelease>,
+}
+
+#[derive(Serialize)]
+pub struct PhpRelease {
+    pub version: String,
+    pub size: u64,
+    pub installed: bool,
 }
 
 #[derive(Clone)]
-pub struct Catalog(Vec<(Release, String)>, #[cfg(unix)] Vec<UnixPackage>);
+pub struct Catalog {
+    entries: Vec<(Release, String)>,
+    #[cfg(windows)]
+    php_alternatives: Vec<Release>,
+    #[cfg(unix)]
+    system: Vec<UnixPackage>,
+}
 
 #[cfg(unix)]
 #[derive(Clone)]
@@ -59,8 +74,8 @@ impl Default for Catalog {
             (Mysql,"26.10.0.1","https://cdn.mysql.com/Downloads/MySQL-26.10/mysql-26.10.0.1-winx64.zip",384547931,"8f313612e2efbb46643d7105595373daa77cb55179715cb6ac96382457c21291"),
             (Postgresql,"19.0","https://get.enterprisedb.com/postgresql/postgresql-19.0-4-windows-x64-binaries.zip",68540492,"f46b3a4e94a932a3627e0ebc88935a13ed61cee9f6c476b6860635a76eb37e80")
         ];
-        Self(
-            entries
+        Self {
+            entries: entries
                 .into_iter()
                 .map(|(id, v, url, size, hash)| {
                     (
@@ -75,8 +90,30 @@ impl Default for Catalog {
                     )
                 })
                 .collect(),
+            #[cfg(windows)]
+            php_alternatives: [
+                ("8.5.13", "vs17", 36539776, "792fe1553895ee98f9bc3c9d50c539910f7d0066676a6523207ca91429d4d475"),
+                ("8.4.28", "vs17", 35555433, "59ccaa095d0f0c3fbb9f7e2bfd86713ebac032d5783cc22bc8934e2285629999"),
+                ("8.3.37", "vs16", 34336253, "07984bdcfd4391888954c2e73b1cf2c0d403cfa5fd8cb32ad60ddcd854c6b7de"),
+                ("8.2.36", "vs16", 33897652, "324a5d297a82e2d8f3748c8a30b61247cb70fa1fc54927f6ccb5d9272ee437f7"),
+                // Final Windows TS x64 builds. These are opt-in pins outside the
+                // live feed. SHA-256 checked against ScoopInstaller/Versions.
+                // The archive server requires the original compiler tag case.
+                ("7.4.33", "vc15", 26237519, "cdbb85b45f38f282f05764ca08648b5f92db99c75b2fb3848eb4a559f6553b48"),
+                ("7.3.33", "VC15", 25760881, "eabf265d817ea534eeeeb51995693a8fd215bc6cfc42d5fcd5e5cd56a1d5da53"),
+                ("7.2.34", "VC15", 26265301, "3a3d026aacf8da57ff01ace2f78f8f57494744bfb669f8545cc8f9c4ff0450a5"),
+                ("7.1.33", "VC14", 24407222, "2f6b0c6b62de88cf5cc16e68ac6d5e3b73fc01bcb03b51fe8c8534965b8e808c"),
+                ("7.0.33", "VC14", 24539294, "8a22c93732b576507888e011b147df80beee7b7e24f527cb6e1282b5228350c2"),
+                ("5.6.40", "VC11", 23154551, "b312df0b16ec645adfd7ad39ce6f9dd294a4dfeb8130ee8041f8af0f89f62904"),
+            ].into_iter().map(|(version, compiler, size, hash)| Release {
+                id: Php,
+                version: version.into(),
+                url: format!("https://downloads.php.net/~windows/releases/archives/php-{version}-Win32-{compiler}-x64.zip"),
+                size,
+                sha256: hash.into(),
+            }).collect(),
             #[cfg(unix)]
-            ServiceId::ALL
+            system: ServiceId::ALL
                 .into_iter()
                 .map(|id| UnixPackage {
                     id,
@@ -86,11 +123,11 @@ impl Default for Catalog {
                     error: None,
                 })
                 .collect(),
-        )
+        }
     }
 }
 
-fn curl(url: &str, limit: u64, seconds: u16) -> Result<std::process::Command, String> {
+pub(crate) fn curl(url: &str, limit: u64, seconds: u16) -> Result<std::process::Command, String> {
     #[cfg(windows)]
     let mut cmd = {
         use std::os::windows::process::CommandExt;
@@ -122,11 +159,10 @@ fn curl(url: &str, limit: u64, seconds: u16) -> Result<std::process::Command, St
     ]);
     Ok(cmd)
 }
-#[cfg(windows)]
 fn response(cmd: &mut std::process::Command) -> Result<String, String> {
     let out = cmd
         .output()
-        .map_err(|e| format!("Unable to run Windows curl. {e}"))?;
+        .map_err(|e| format!("Unable to run curl. {e}"))?;
     if !out.status.success() {
         return Err(format!(
             "Download failed. {}",
@@ -135,11 +171,9 @@ fn response(cmd: &mut std::process::Command) -> Result<String, String> {
     }
     String::from_utf8(out.stdout).map_err(|_| "Invalid update metadata.".into())
 }
-#[cfg(windows)]
 pub(crate) fn fetch_text(url: &str) -> Result<String, String> {
     response(&mut curl(url, 4 * 1024 * 1024, 25)?)
 }
-#[cfg(windows)]
 pub(crate) fn download_size(url: &str) -> Result<u64, String> {
     response(curl(url, 1024 * 1024 * 1024, 25)?.arg("--head"))?
         .lines()
@@ -163,7 +197,7 @@ impl Catalog {
     pub fn refresh(&mut self) {
         #[cfg(unix)]
         std::thread::scope(|s| {
-            for item in &mut self.1 {
+            for item in &mut self.system {
                 s.spawn(move || {
                     item.installed = crate::unix_updates::installed(item.id);
                     match crate::unix_updates::check(item.id) {
@@ -179,8 +213,8 @@ impl Catalog {
         });
         #[cfg(windows)]
         if MANAGED {
-            std::thread::scope(|s| {
-                for (current, notice) in &mut self.0 {
+            let php = std::thread::scope(|s| {
+                for (current, notice) in self.entries.iter_mut().filter(|(r, _)| r.id != Php) {
                     s.spawn(move || {
                         *notice = match crate::releases::latest(current.id) {
                             Ok(next) => current.accept(next).err().unwrap_or_default(),
@@ -188,8 +222,65 @@ impl Catalog {
                         };
                     });
                 }
+                crate::releases::php_releases()
             });
+            if let Some((current, notice)) = self.entries.iter_mut().find(|(r, _)| r.id == Php) {
+                *notice = php
+                    .and_then(|builds| refresh_php(current, &mut self.php_alternatives, builds))
+                    .err()
+                    .unwrap_or_default();
+            }
         }
+    }
+
+    #[cfg(windows)]
+    fn php_releases(&self) -> impl Iterator<Item = &Release> {
+        self.entries
+            .iter()
+            .map(|(r, _)| r)
+            .filter(|r| r.id == Php)
+            .chain(self.php_alternatives.iter())
+    }
+}
+
+#[cfg(windows)]
+fn refresh_php(
+    latest: &mut Release,
+    alternatives: &mut Vec<Release>,
+    builds: Vec<Result<Release, String>>,
+) -> Result<(), String> {
+    let mut errors = Vec::new();
+    let mut branches = vec![latest.clone()];
+    branches.append(alternatives);
+    for build in builds {
+        let result = build.and_then(|next| {
+            if next.id != Php || !next.version.starts_with("8.") {
+                return Err("Archived PHP releases cannot be changed by the update feed.".into());
+            }
+            let branch = next.version.rsplit_once('.').map(|(v, _)| v);
+            if let Some(current) = branches
+                .iter_mut()
+                .find(|r| r.version.rsplit_once('.').map(|(v, _)| v) == branch)
+            {
+                current.accept(next)
+            } else if next.valid() {
+                branches.push(next);
+                Ok(())
+            } else {
+                Err("Invalid PHP release.".into())
+            }
+        });
+        if let Err(e) = result {
+            errors.push(e);
+        }
+    }
+    branches.sort_by_cached_key(|r| std::cmp::Reverse(parts(&r.version)));
+    *latest = branches.remove(0);
+    *alternatives = branches;
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join(" "))
     }
 }
 
@@ -271,9 +362,17 @@ pub(crate) fn download_file(
     path: &Path,
     progress: impl Fn(u64) -> Result<(), String>,
 ) -> Result<(), String> {
+    download_with_command(&mut curl(url, size, 1800)?, path, progress)
+}
+
+pub(crate) fn download_with_command(
+    cmd: &mut std::process::Command,
+    path: &Path,
+    mut progress: impl FnMut(u64) -> Result<(), String>,
+) -> Result<(), String> {
     use std::{process::Stdio, time::Duration};
     progress(0)?;
-    let mut child = curl(url, size, 1800)?
+    let mut child = cmd
         .arg("--output")
         .arg(path)
         .stdin(Stdio::null())
@@ -337,6 +436,20 @@ impl Release {
                 "bin/httpd.exe",
                 "modules/mod_rewrite.so",
                 "bin/libhttpd.dll",
+            ],
+            Php if self.version.starts_with("5.") => &[
+                "php.exe",
+                "php5apache2_4.dll",
+                "php5ts.dll",
+                "ext/php_pdo_mysql.dll",
+                "ext/php_pdo_pgsql.dll",
+            ],
+            Php if self.version.starts_with("7.") => &[
+                "php.exe",
+                "php7apache2_4.dll",
+                "php7ts.dll",
+                "ext/php_pdo_mysql.dll",
+                "ext/php_pdo_pgsql.dll",
             ],
             Php => &[
                 "php.exe",
@@ -407,6 +520,7 @@ impl Release {
             note: String::new(),
             installed,
             check_error: (!notice.is_empty()).then(|| notice.to_string()),
+            php_releases: Vec::new(),
         };
         if !MANAGED {
             result.size = 0;
@@ -457,18 +571,45 @@ impl Release {
 impl Manager {
     pub fn runtime_packages(&self, catalog: &Catalog) -> Vec<RuntimePackage> {
         #[cfg(unix)]
-        return catalog.1.iter().map(|item|{
-            let mut note=item.note.clone();
-            if matches!(item.id,Mysql|Postgresql){
+        return catalog.system.iter().map(|item| {
+            let mut note = item.note.clone();
+            if matches!(item.id, Mysql | Postgresql) {
                 note.push_str(" Back up existing databases and check migration requirements before upgrading.");
             }
-            RuntimePackage{id:item.id,installed:item.installed.clone(),version:item.version.clone(),size:0,status:"manual",note,check_error:item.error.clone()}
+            RuntimePackage {
+                id: item.id,
+                installed: item.installed.clone(),
+                version: item.version.clone(),
+                size: 0,
+                status: "manual",
+                note,
+                check_error: item.error.clone(),
+                php_releases: Vec::new(),
+            }
         }).collect();
         #[cfg(windows)]
         catalog
-            .0
+            .entries
             .iter()
-            .map(|(r, note)| r.info(self, note))
+            .map(|(r, note)| {
+                let mut package = r.info(self, note);
+                if MANAGED && r.id == Php {
+                    package.php_releases = catalog
+                        .php_releases()
+                        .map(|build| {
+                            let target = build.target(&self.home);
+                            PhpRelease {
+                                version: build.version.clone(),
+                                size: build.size,
+                                installed: build.validate_files(&target).is_ok()
+                                    && fs::read_to_string(target.join(".source"))
+                                        .is_ok_and(|url| url == build.url),
+                            }
+                        })
+                        .collect();
+                }
+                package
+            })
             .collect()
     }
     pub fn install_package(&mut self, catalog: &Catalog, id: ServiceId) -> Result<(), String> {
@@ -480,9 +621,39 @@ impl Manager {
         id: ServiceId,
         notify: Observer<'_>,
     ) -> Result<(), String> {
+        self.install_version_with_progress(catalog, id, None, notify)
+    }
+
+    /// Explicit versions are installed alongside the default. Resolve only
+    /// through the approved catalog, never a path or URL from the webview.
+    pub fn install_version_with_progress(
+        &mut self,
+        catalog: &Catalog,
+        id: ServiceId,
+        version: Option<&str>,
+        notify: Observer<'_>,
+    ) -> Result<(), String> {
+        if let Some(version) = version {
+            #[cfg(windows)]
+            if id == Php {
+                let release = catalog
+                    .php_releases()
+                    .find(|r| r.version == version)
+                    .ok_or("This PHP version is unavailable. Check for updates and try again.")?;
+                self.provision(release, None, notify)?;
+                self.record("PHP", format!("Installed PHP {version} for project use."));
+                return Ok(());
+            }
+            return Err(format!(
+                "Cannot install {} {version} alongside the default on this platform.",
+                id.name()
+            ));
+        }
+        // Only changing a workspace default requires downtime. Explicit
+        // side-by-side installs above never overwrite an existing build.
         self.require_stopped()?;
         let release = catalog
-            .0
+            .entries
             .iter()
             .find(|(r, _)| r.id == id)
             .ok_or("Unknown runtime.")?;
@@ -493,7 +664,7 @@ impl Manager {
         self.require_stopped()?;
         let releases = Catalog::default();
         let (pin, _) = releases
-            .0
+            .entries
             .iter()
             .find(|(r, _)| r.id == id)
             .ok_or("Unknown runtime.")?;
@@ -509,12 +680,39 @@ impl Manager {
         if !MANAGED || !r.valid() {
             return Err("This package is unavailable for this platform.".into());
         }
+        if r.id == Php && !r.version.starts_with("8.") {
+            return Err("Install archived PHP versions for individual projects only.".into());
+        }
         let package = r.info(self, "");
         if package.status == "installed" {
             return Ok(());
         }
         if package.status == "migration" {
             return Err(package.note);
+        }
+        let target = self.provision(r, offline, notify)?;
+        let mut cfg = self.cfg.clone();
+        r.id.set_path(
+            &mut cfg.settings,
+            target.join(r.required()[0]).to_string_lossy().into_owned(),
+        );
+        cfg.persist(&self.home)?;
+        self.cfg = cfg;
+        self.record(
+            r.id.name(),
+            format!("Installed {} in the LiteAMP runtime folder.", r.version),
+        );
+        Ok(())
+    }
+
+    fn provision(
+        &self,
+        r: &Release,
+        offline: Option<&Path>,
+        notify: Observer<'_>,
+    ) -> Result<PathBuf, String> {
+        if !MANAGED || !r.valid() {
+            return Err("This package is unavailable for this platform.".into());
         }
         let target = r.target(&self.home);
         let parent = target.parent().unwrap();
@@ -546,18 +744,7 @@ impl Manager {
                 "An unrelated build occupies this version folder. Check the existing files.".into(),
             );
         }
-        let mut cfg = self.cfg.clone();
-        r.id.set_path(
-            &mut cfg.settings,
-            target.join(r.required()[0]).to_string_lossy().into_owned(),
-        );
-        cfg.persist(&self.home)?;
-        self.cfg = cfg;
-        self.record(
-            r.id.name(),
-            format!("Installed {} in the LiteAMP runtime folder.", r.version),
-        );
-        Ok(())
+        Ok(target)
     }
 }
 fn err(e: impl std::fmt::Display) -> String {
@@ -682,7 +869,7 @@ mod tests {
     }
 
     fn fixture(tmp: &Path, filenames: &[&str]) -> (Release, PathBuf) {
-        let mut r = Catalog::default().0.remove(0).0;
+        let mut r = Catalog::default().entries.remove(0).0;
         let path = tmp.join("fixture.zip");
         let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
         for name in filenames {
@@ -701,6 +888,179 @@ mod tests {
         "Apache24/modules/mod_rewrite.so",
         "Apache24/bin/libhttpd.dll",
     ];
+
+    #[test]
+    fn php_alternatives_preserve_the_default_and_reject_unlisted_versions() {
+        let (tmp, mut manager, _) = previous();
+        let mut list = Catalog::default();
+        let original = list.php_releases().next().unwrap().clone();
+        let (fixture, path) = fixture(tmp.path(), original.required());
+        // Use a test archive, with every required filename, for two versions.
+        let mut primary = original;
+        primary.sha256 = fixture.sha256.clone();
+        primary.size = fixture.size;
+        manager.install(&primary, Some(&path), &|_| true).unwrap();
+        let previous_settings = manager.cfg.settings.clone();
+        let before = fs::read(tmp.path().join("projects.json")).unwrap();
+        let other = &mut list.php_alternatives[0];
+        other.sha256 = fixture.sha256;
+        other.size = fixture.size;
+        let version = other.version.clone();
+        manager.provision(other, Some(&path), &|_| true).unwrap();
+        manager
+            .install_version_with_progress(&list, Php, Some(&version), &|_| true)
+            .unwrap();
+        assert!(manager
+            .install_version_with_progress(&list, Php, Some("../other"), &|_| true)
+            .is_err());
+        assert!(manager
+            .install_version_with_progress(&list, Apache, Some(&version), &|_| true)
+            .is_err());
+        assert_eq!(manager.cfg.settings, previous_settings);
+        assert_eq!(fs::read(tmp.path().join("projects.json")).unwrap(), before);
+        let versions = manager.php_versions();
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0].version, primary.version);
+        assert_eq!(versions[1].version, version);
+        let packages = manager.runtime_packages(&list);
+        assert_eq!(packages.len(), 4);
+        let php = packages.iter().find(|pkg| pkg.id == Php).unwrap();
+        assert_eq!(php.php_releases.iter().filter(|r| r.installed).count(), 2);
+    }
+
+    #[test]
+    fn archived_php_is_pinned_and_only_installs_alongside_the_default() {
+        let (tmp, mut manager, _) = previous();
+        let before = fs::read(tmp.path().join("projects.json")).unwrap();
+        let mut catalog = Catalog::default();
+        let mut latest = catalog.php_releases().next().unwrap().clone();
+        let archived = ["7.4.33", "7.3.33", "7.2.34", "7.1.33", "7.0.33", "5.6.40"];
+        let mut unexpected = catalog.php_alternatives.last().unwrap().clone();
+        unexpected.version = "5.6.99".into();
+        assert!(refresh_php(
+            &mut latest,
+            &mut catalog.php_alternatives,
+            vec![Ok(unexpected)],
+        )
+        .is_err());
+        assert!(latest.version.starts_with("8."));
+        let choices = manager.runtime_packages(&catalog);
+        let php = choices.iter().find(|r| r.id == Php).unwrap();
+        assert_eq!(php.version, latest.version);
+        assert_eq!(
+            php.php_releases
+                .iter()
+                .filter(|build| !build.version.starts_with("8."))
+                .map(|build| build.version.as_str())
+                .collect::<Vec<_>>(),
+            archived
+        );
+        for version in archived {
+            let release = catalog
+                .php_alternatives
+                .iter_mut()
+                .find(|r| r.version == version)
+                .unwrap();
+            assert!(release.valid());
+            assert!(release.url.starts_with(&format!(
+                "https://downloads.php.net/~windows/releases/archives/php-{version}-Win32-"
+            )));
+            assert!(release.url.ends_with("-x64.zip"));
+            let (test, zip) = fixture(tmp.path(), release.required());
+            release.size = test.size;
+            release.sha256 = test.sha256;
+            assert!(manager.install(release, Some(&zip), &|_| true).is_err());
+            let dir = manager.provision(release, Some(&zip), &|_| true).unwrap();
+            assert!(dir
+                .join(format!("php{}apache2_4.dll", &version[..1]))
+                .is_file());
+            assert!(latest.validate_files(&dir).is_err());
+            manager
+                .install_version_with_progress(&catalog, Php, Some(version), &|_| true)
+                .unwrap();
+        }
+        assert_eq!(fs::read(tmp.path().join("projects.json")).unwrap(), before);
+        let packages = manager.runtime_packages(&catalog);
+        let php = packages.iter().find(|r| r.id == Php).unwrap();
+        assert_eq!(
+            php.php_releases.iter().filter(|r| r.installed).count(),
+            archived.len()
+        );
+    }
+
+    #[test]
+    #[ignore = "downloads all six official archived Windows x64 PHP builds"]
+    fn live_archived_php_builds() {
+        let (_tmp, mut manager, _) = previous();
+        let catalog = Catalog::default();
+        let default = manager.cfg.settings.php.clone();
+        for r in catalog
+            .php_releases()
+            .filter(|r| !r.version.starts_with("8."))
+        {
+            manager
+                .install_version_with_progress(&catalog, Php, Some(&r.version), &|_| true)
+                .unwrap_or_else(|e| panic!("PHP {}: {e}", r.version));
+            assert!(manager
+                .php_versions()
+                .iter()
+                .any(|p| p.version == r.version));
+        }
+        assert_eq!(manager.cfg.settings.php, default);
+    }
+
+    #[test]
+    fn independent_php_updates_keep_verified_builds_on_failure() {
+        let mut list = Catalog::default();
+        let mut latest = list.php_releases().next().unwrap().clone();
+        let old = list.php_alternatives[0].clone();
+        let mut changed = old.clone();
+        changed.sha256 = "0".repeat(64);
+        let mut newer = old.clone();
+        let branch = old.version.rsplit_once('.').unwrap().0;
+        newer.version = format!("{branch}.999");
+        newer.url = old.url.replace(&old.version, &newer.version);
+        assert!(refresh_php(&mut latest, &mut list.php_alternatives, vec![Ok(changed)]).is_err());
+        assert_eq!(list.php_alternatives[0].sha256, old.sha256);
+        refresh_php(
+            &mut latest,
+            &mut list.php_alternatives,
+            vec![Ok(newer.clone())],
+        )
+        .unwrap();
+        assert_eq!(list.php_alternatives[0].version, newer.version);
+        assert!(refresh_php(&mut latest, &mut list.php_alternatives, vec![Ok(old)]).is_err());
+        assert_eq!(list.php_alternatives[0].version, newer.version);
+    }
+
+    #[test]
+    #[ignore = "checks the official feed and downloads a real PHP archive"]
+    fn live_side_by_side_php() {
+        let (_tmp, mut manager, _) = previous();
+        let mut list = Catalog::default();
+        let latest = &mut list
+            .entries
+            .iter_mut()
+            .find(|(r, _)| r.id == Php)
+            .unwrap()
+            .0;
+        refresh_php(
+            latest,
+            &mut list.php_alternatives,
+            crate::releases::php_releases().unwrap(),
+        )
+        .unwrap();
+        let version = list.php_alternatives[0].version.clone();
+        let default = manager.cfg.settings.php.clone();
+        manager
+            .install_version_with_progress(&list, Php, Some(&version), &|_| true)
+            .unwrap();
+        assert!(manager
+            .php_versions()
+            .iter()
+            .any(|item| item.version == version));
+        assert_eq!(manager.cfg.settings.php, default);
+    }
     #[test]
     fn bad_packages_never_replace_installed_build() {
         let (tmp, mut manager, old) = previous();
@@ -774,7 +1134,7 @@ mod tests {
         let (_tmp, mut manager, old) = previous();
         let mut list = Catalog::default();
         list.refresh();
-        let (r, notice) = &list.0[0];
+        let (r, notice) = &list.entries[0];
         assert!(notice.is_empty(), "{notice}");
         assert_eq!(r.info(&manager, "").status, "update");
         let calls = std::cell::Cell::new(0);

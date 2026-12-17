@@ -10,6 +10,7 @@
     type Settings,
     type ServiceId,
     type SettingsSection,
+    type Snapshot,
   } from './api'
   import { errorText, serviceNames, type Theme } from './workspace'
   import Icon from './Icon.svelte'
@@ -18,6 +19,8 @@
 
   let {
     settings,
+    snapshot,
+    phpTab = $bindable(),
     project,
     trayAvailable,
     launch,
@@ -36,9 +39,12 @@
     theme,
     setTheme,
     managePins,
+    composer,
     about,
   }: {
     settings: Settings
+    snapshot: Snapshot
+    phpTab: 'settings' | 'extensions' | 'xdebug'
     project: Project
     trayAvailable: boolean
     launch: LaunchPreferences
@@ -49,7 +55,7 @@
     running: boolean
     save: (draft: Settings) => void
     installing?: ServiceId
-    install: (id: ServiceId) => Promise<void>
+    install: (id: ServiceId, version?: string) => Promise<void>
     stop: () => void
     section: SettingsSection
     hasEdits?: boolean
@@ -57,10 +63,25 @@
     theme: Theme
     setTheme: (value: Theme) => void
     managePins: () => void
+    composer: () => void
     about: () => void
   } = $props()
 
   const services = ['apache', 'php', 'mysql', 'postgresql'] as const
+  const phpTabs = [
+    ['settings', 'Settings'],
+    ['extensions', 'Extensions'],
+    ['xdebug', 'Xdebug'],
+  ] as const
+  const showBuild = $derived(section === 'php' && phpTab !== 'settings')
+  let extensionModule = $state.raw<Promise<typeof import('./PhpExtensions.svelte')>>()
+  $effect(() => {
+    if (showBuild) extensionModule ??= import('./PhpExtensions.svelte')
+  })
+  let extensionEdits = $state(false)
+  let debugEdits = $state(false)
+  const buildEdited = $derived(extensionEdits || debugEdits)
+  let buildBusy = $state(false)
   const categories = [
     ['general', 'General', 'sliders-horizontal'],
     ['runtimes', 'Runtimes', 'package'],
@@ -113,9 +134,15 @@
   ])
   const changed = $derived(dirty.length > 0)
   $effect(() => {
-    hasEdits = changed
+    hasEdits = changed || buildEdited
   })
-  const busy = $derived(disabled || resetting || choosing)
+  const busy = $derived(disabled || resetting || choosing || buildBusy)
+  // Keep the independent extension drafts mounted through a workspace save.
+  const savedSettings = $derived(JSON.stringify(settings))
+  $effect(() => {
+    savedSettings
+    untrack(revert)
+  })
   const badField = $derived.by(() => {
     const invalid = visibleFields.find(([key]) => invalidPath(draft[key]))
     if (invalid) return { section: 'runtimes' as const, target: invalid[0], label: invalid[1] + ' path' }
@@ -218,6 +245,7 @@
     if (!badField) return
     const { section: to, target } = badField
     section = to
+    if (to === 'php') phpTab = 'settings'
     await tick()
     if (to === 'runtimes' && advanced) advanced.open = true
     const field = document.getElementById(target)
@@ -256,7 +284,7 @@
 {/snippet}
 
 {#snippet marker(id: SettingsSection)}
-  {#if dirty.some((s) => s === id)}
+  {#if dirty.some((s) => s === id) || (id === 'php' && buildEdited)}
     <span
       class="marker"
       class:invalid={badField?.section === id}
@@ -289,6 +317,18 @@
   </div>
 
   <div class="settings-body">
+    {#if section === 'php'}
+      <div class="tabs php-tabs" role="group" aria-label="PHP options">
+        {#each phpTabs as [id, label]}
+          <button aria-pressed={phpTab === id} onclick={() => (phpTab = id)} disabled={busy}>
+            {label}
+            {#if id === 'settings' ? dirty.includes('php') : id === 'extensions' ? extensionEdits : debugEdits}
+              <span class="marker" aria-hidden="true" title="Unsaved changes"></span>
+            {/if}
+          </button>
+        {/each}
+      </div>
+    {/if}
     {#if section === 'general'}
       <div class="section-title"><h2>General</h2></div>
       <section class="panel general" aria-label="General settings">
@@ -365,7 +405,7 @@
               {#if launch.startServices}
                 <strong>{project.name}</strong> · {projectServices}
               {:else}
-                Start the selected project’s services whenever LiteAMP opens.
+                Start services for the last selected project when LiteAMP opens.
               {/if}
             </p>
             {#if launch.startServices}
@@ -420,7 +460,7 @@
           <img src="/assets/mark.svg" alt="" width="37" height="37" />
           <div class="grow">
             <h3>About LiteAMP</h3>
-            <p class="meta">View the app version, credits and GitHub repository.</p>
+              <p class="meta">Check for app updates, view credits and open the GitHub repository.</p>
           </div>
           <button class="btn" onclick={about}>View details<Icon name="chevron-right" size="sm" /></button>
         </div>
@@ -436,12 +476,20 @@
         {paths}
         {platform}
       />
+      <div class="panel item composer">
+        <span class="avatar"><Icon name="package" /></span>
+        <div class="grow">
+          <h3>Composer</h3>
+          <p class="meta">Install or update Composer and manage PHP dependencies for each project.</p>
+        </div>
+        <button class="btn" onclick={composer}>Open Composer<Icon name="chevron-right" size="sm" /></button>
+      </div>
       <details class="panel paths" bind:this={advanced} open={pathsChanged}>
         <summary>Executable paths</summary>
         <div class="runtime stack">
           <p class="meta">
             Select trusted executables installed on this computer. LiteAMP keeps its configuration and
-            database files separate.
+            database files separate. PHP paths here set the default for projects without a pinned version.
             {windows
               ? 'Use a thread-safe PHP build that matches Apache.'
               : 'Use matching versions of PHP CLI and PHP-FPM.'}
@@ -481,12 +529,12 @@
       </details>
     {:else if section === 'web'}
       {@render localWeb()}
-    {:else}
+    {:else if !showBuild}
       {@const id = section}
       {#if running}
         <div class="alert running">
           <Icon name="circle-alert" />
-          <p class="grow">Stop all services before saving changes.</p>
+          <p class="grow">Stop all projects before saving workspace settings.</p>
           <button class="btn" onclick={stop} disabled={busy}
             ><Icon name="square" size="sm" />Stop all</button
           >
@@ -506,9 +554,29 @@
         />
       {/key}
     {/if}
+    {#if extensionModule}
+      <div hidden={!showBuild}>
+        {#await extensionModule}
+          <p class="meta" role="status">Loading PHP controls…</p>
+        {:then { default: PhpExtensions }}
+          <PhpExtensions
+            {snapshot}
+            active={showBuild}
+            debug={phpTab === 'xdebug'}
+            {disabled}
+            bind:extensionEdits
+            bind:debugEdits
+            bind:working={buildBusy}
+            runtimes={() => navigate('runtimes')}
+          />
+        {:catch error}
+          <p class="field-error break" role="alert">{errorText(error)}</p>
+        {/await}
+      </div>
+    {/if}
   </div>
 
-  {#if changed}
+  {#if changed && !showBuild}
     <div class="save-area">
       <div class="panel actions">
         <div class="grow">
@@ -526,12 +594,12 @@
           {/if}
         </div>
         <div class="row">
-          <button class="btn" disabled={busy} onclick={revert}>Revert all</button>
+          <button class="btn" disabled={busy} onclick={revert}>{buildEdited ? 'Revert settings' : 'Revert all'}</button>
           {#if running && (section === 'web' || section === 'general')}
             <button class="btn" onclick={stop} disabled={busy}>Stop all</button>
           {/if}
           <button class="btn primary" onclick={persist} disabled={busy || running || !!badField}
-            >Save all</button
+            >{buildEdited ? 'Save settings' : 'Save all'}</button
           >
         </div>
       </div>
@@ -550,6 +618,14 @@
     z-index: 2;
     background: var(--bg);
     padding: 5px 0 19px;
+  }
+  .php-tabs {
+    width: fit-content;
+    margin-bottom: 16px;
+  }
+  .php-tabs button {
+    position: relative;
+    min-width: max-content;
   }
   .sections {
     display: flex;
@@ -648,6 +724,9 @@
     gap: 2px;
     margin-top: 5px;
     font-size: 0.83rem;
+  }
+  .composer {
+    margin-top: 14px;
   }
   .paths {
     margin-top: 14px;

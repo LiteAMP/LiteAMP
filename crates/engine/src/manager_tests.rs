@@ -16,6 +16,9 @@ fn project(manager: &Manager) -> Project {
     let root = manager.home.parent().unwrap().join("My site/public");
     fs::create_dir_all(&root).unwrap();
     Project {
+        php_runtime: None,
+        mysql_port: None,
+        postgres_port: None,
         template: None,
         admin_user: String::new(),
         id: String::new(),
@@ -31,6 +34,61 @@ fn project(manager: &Manager) -> Project {
         postgresql: true,
         pinned: true,
     }
+}
+
+#[test]
+fn project_pins_and_ports_survive_default_changes_and_missing_binaries() {
+    let (_scratch, mut manager) = workspace();
+    let mut p = project(&manager);
+    let home = manager.home.clone();
+    let welcome = manager.cfg.selected.clone();
+    let dir = home.join("pinned/8.4.1");
+    fs::create_dir_all(&dir).unwrap();
+    let php = dir.join("php");
+    fs::write(&php, b"").unwrap();
+    let path = php.to_string_lossy().into_owned();
+    p.php_runtime = Some(crate::PhpRuntime {
+        php: path.clone(),
+        fpm: path.clone(),
+    });
+    p.mysql_port = Some(13902);
+    p.postgres_port = Some(15902);
+    manager.save_project(p).unwrap();
+    let mut defaults = manager.cfg.settings.clone();
+    defaults.php = std::env::current_exe()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    manager.save_settings(defaults.clone()).unwrap();
+    let snapshot = manager.snapshot();
+    assert_eq!(snapshot.settings, defaults);
+    assert_eq!(snapshot.services[1].version, "8.4.1");
+    assert_eq!(snapshot.services[2].port, Some(13902));
+    assert_eq!(snapshot.services[3].port, Some(15902));
+    assert!(snapshot.running_projects.is_empty());
+    let selected = snapshot.selected;
+    manager.select(welcome).unwrap();
+    assert_eq!(
+        manager.snapshot().services[2].port,
+        Some(defaults.mysql_port)
+    );
+    assert!(manager
+        .control_project("missing", Action::Start, None, None)
+        .is_err());
+    drop(manager);
+    fs::remove_file(php).unwrap();
+    let mut reopened = Manager::open(home).unwrap();
+    reopened.select(selected).unwrap();
+    assert!(reopened.snapshot().services[1].missing);
+    assert!(reopened
+        .control(Action::Start, None, None)
+        .unwrap_err()
+        .contains("PHP"));
+    assert_eq!(
+        reopened.cfg.current().php_runtime.as_ref().unwrap().php,
+        path
+    );
+    assert!(!reopened.running());
 }
 
 #[test]

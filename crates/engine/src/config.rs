@@ -13,7 +13,45 @@ use tempfile::NamedTempFile;
 use uuid::Uuid;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct PhpRuntime {
+    pub php: String,
+    #[serde(default)]
+    pub fpm: String,
+}
+
+impl PhpRuntime {
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        for (label, file) in [("PHP", &self.php), ("PHP-FPM", &self.fpm)] {
+            if label == "PHP-FPM" && cfg!(windows) && file.is_empty() {
+                continue;
+            }
+            let path = Path::new(file);
+            if !path.is_absolute() || file.chars().any(char::is_control) || !path.is_file() {
+                return Err(format!(
+                    "Choose an installed {label} executable in Project settings."
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Project {
+    #[serde(
+        default,
+        rename = "phpRuntime",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub php_runtime: Option<PhpRuntime>,
+    #[serde(default, rename = "mysqlPort", skip_serializing_if = "Option::is_none")]
+    pub mysql_port: Option<u16>,
+    #[serde(
+        default,
+        rename = "postgresPort",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub postgres_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<crate::TemplateId>,
     #[serde(
@@ -48,6 +86,19 @@ fn mail_port() -> u16 {
 }
 
 impl Project {
+    /// Never write resolved paths back to the workspace default. Unpinned
+    /// projects follow updates, while explicit pins keep their exact build.
+    pub(crate) fn settings(&self, defaults: &Settings) -> Settings {
+        let mut resolved = defaults.clone();
+        if let Some(runtime) = &self.php_runtime {
+            resolved.php.clone_from(&runtime.php);
+            resolved.fpm.clone_from(&runtime.fpm);
+        }
+        resolved.mysql_port = self.mysql_port.unwrap_or(defaults.mysql_port);
+        resolved.postgres_port = self.postgres_port.unwrap_or(defaults.postgres_port);
+        resolved
+    }
+
     pub fn hostname(&self) -> &str {
         if self.host.is_empty() {
             "127.0.0.1"
@@ -131,6 +182,12 @@ pub struct LaunchPreferences {
 
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Config {
+    #[serde(
+        default,
+        rename = "phpExtensions",
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub php_extensions: std::collections::BTreeMap<String, crate::extensions::Profile>,
     pub projects: Vec<Project>,
     pub selected: String,
     pub settings: Settings,
@@ -204,6 +261,9 @@ impl Config {
             .find(|&p| p != settings.mysql_port && p != settings.postgres_port && free(p))
             .ok_or("No web port is available.")?;
         let project = Project {
+            php_runtime: None,
+            mysql_port: None,
+            postgres_port: None,
             template: None,
             admin_user: String::new(),
             id: selected.clone(),
@@ -220,6 +280,7 @@ impl Config {
             pinned: true,
         };
         let cfg = Self {
+            php_extensions: Default::default(),
             selected,
             projects: vec![project],
             settings,
@@ -231,10 +292,14 @@ impl Config {
     }
 
     pub fn current(&self) -> &Project {
+        self.project(&self.selected).expect("validated selection")
+    }
+
+    pub fn project(&self, id: &str) -> Result<&Project, String> {
         self.projects
             .iter()
-            .find(|p| p.id == self.selected)
-            .expect("validated selection")
+            .find(|p| p.id == id)
+            .ok_or_else(|| "Project not found.".to_owned())
     }
 
     pub fn persist(&self, home: &Path) -> Result<(), String> {
@@ -288,8 +353,17 @@ impl Config {
             if p.mail && p.mail_port < 1024 {
                 return Err("Use a port above 1023 for the mail tester.".into());
             }
-            // Only the selected project runs. All projects may share 80 / 443.
-            let mut ports = std::collections::HashSet::from([s.mysql_port, s.postgres_port]);
+            // Preserve legacy projects that share ports. Cross-site conflicts
+            // are checked at start, against services actually listening.
+            let mysql = p.mysql_port.unwrap_or(s.mysql_port);
+            let postgres = p.postgres_port.unwrap_or(s.postgres_port);
+            if mysql < 1024 || postgres < 1024 || mysql == postgres {
+                return Err(format!(
+                    "Choose distinct database ports above 1023 for {}.",
+                    p.name
+                ));
+            }
+            let mut ports = std::collections::HashSet::from([mysql, postgres]);
             for port in [
                 Some(p.port),
                 p.https.then_some(p.https_port),
@@ -308,8 +382,8 @@ impl Config {
 
     pub fn alternative(&self) -> Option<u16> {
         let start = self.current().port;
-        let s = &self.settings;
         let p = self.current();
+        let s = p.settings(&self.settings);
         let next = if start == 80 {
             8080
         } else {
@@ -391,11 +465,43 @@ fn discover(home: &Path, variable: &str, group: &str, names: &[&str]) -> String 
         for name in names {
             let binary = dir.join(format!("{name}{}", env::consts::EXE_SUFFIX));
             if binary.is_file() {
+                // A first launch or a missing settings file must never make
+                // an archived project runtime the default for new sites.
+                #[cfg(windows)]
+                if group == "php" && crate::php_versions::windows_php_major(&dir) != Some(8) {
+                    continue;
+                }
                 return portable_path(&binary);
             }
         }
     }
     String::new()
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn archived_php_does_not_become_the_workspace_default() {
+    let home = tempfile::tempdir().unwrap();
+    let discover_php = || {
+        discover(
+            home.path(),
+            "LITEAMP_TEST_DEFAULT_DISCOVERY",
+            "php",
+            &["php"],
+        )
+    };
+    for (version, major) in [("5.6.40", 5), ("7.4.33", 7), ("8.5.13", 8)] {
+        let dir = home.path().join("runtimes/php").join(version);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("php.exe"), []).unwrap();
+        fs::write(dir.join(format!("php{major}ts.dll")), []).unwrap();
+        fs::write(dir.join(format!("php{major}apache2_4.dll")), []).unwrap();
+        if major == 8 {
+            assert_eq!(PathBuf::from(discover_php()), dir.join("php.exe"));
+        } else {
+            assert!(discover_php().is_empty());
+        }
+    }
 }
 
 impl Settings {

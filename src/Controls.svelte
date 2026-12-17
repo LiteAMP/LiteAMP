@@ -4,6 +4,7 @@
     serviceNames,
     serviceStatus,
     projectStatus,
+    projectIssue,
     siteUrl,
     adminUrl,
     missingRuntimes,
@@ -19,11 +20,13 @@
     tray,
     pending,
     edit,
+    editPhp,
     switchProject,
     openSite,
     openAdmin,
     copyUrl,
     terminal,
+    composer,
     details,
     toggle,
     run,
@@ -36,11 +39,13 @@
     tray: boolean
     pending: Progress | null
     edit: () => void
+    editPhp: () => void
     switchProject: () => void
     openSite: () => void
     openAdmin: () => void
     copyUrl: () => void
     terminal: () => void
+    composer: () => void
     setup: () => void
     setupWeb: () => void
     recheck: () => Promise<void>
@@ -54,6 +59,10 @@
   const disabled = $derived(pending !== null)
   const alternative = $derived(snapshot.alternative ?? undefined)
   const missing = $derived(missingRuntimes(project, snapshot))
+  const issue = $derived(projectIssue(project, snapshot))
+  const choosePhp = $derived(
+    !tray && missing.includes('PHP') && (project.phpRuntime || snapshot.phpVersions.length),
+  )
   const url = $derived(siteUrl(project))
   const admin = $derived(adminUrl(project))
 </script>
@@ -80,20 +89,24 @@
     </button>
   </div>
   {#if alternative && tray}
-    <div class="tray-warning">Another app is using port {project.port}.</div>
+    <div class="tray-warning">Port {project.port} is in use.</div>
   {/if}
-  {#if tray && (snapshot.httpsIssue || snapshot.webSetup)}
-    <div class="tray-warning break">{snapshot.httpsIssue || snapshot.webSetup}</div>
+  {#if tray && (issue || snapshot.httpsIssue || snapshot.webSetup)}
+    <div class="tray-warning break">{issue || snapshot.httpsIssue || snapshot.webSetup}</div>
   {/if}
   {#if missing.length && !ready}
     <p class="setup-hint" class:tray>
-      To start this project, set up {new Intl.ListFormat('en').format(missing)}.
+      {#if choosePhp}
+        Choose an available PHP version for this project.
+      {:else}
+        To start this project, set up {new Intl.ListFormat('en').format(missing)}.
+      {/if}
     </p>
   {/if}
   <div class={tray ? 'tray-actions' : 'buttonbar'}>
-    {#if snapshot.httpsIssue && !ready}
+    {#if (issue || snapshot.httpsIssue) && !ready}
       <button class="btn primary" onclick={tray ? setupWeb : edit} {disabled}>
-        <Icon name="settings-2" size="sm" />{tray ? 'View settings' : 'Edit ports'}
+        <Icon name="settings-2" size="sm" />{tray ? 'View settings' : 'Edit project'}
       </button>
     {:else if snapshot.webSetup && (ready || !missing.length)}
       <button class="btn primary" onclick={setupWeb} {disabled}>
@@ -103,6 +116,10 @@
       <button class="btn primary" onclick={openSite} {disabled}
         ><Icon name="app-window" size="sm" />Open site</button
       >
+    {:else if choosePhp}
+      <button class="btn primary" onclick={editPhp} {disabled}>
+        <Icon name="settings-2" size="sm" />Choose PHP
+      </button>
     {:else if missing.length}
       <button class="btn primary" onclick={setup}><Icon name="package" size="sm" />Set up runtimes</button>
     {:else if alternative}
@@ -125,6 +142,9 @@
       <button class="btn" onclick={terminal}><Icon name="terminal" size="sm" />Terminal</button>
     {/if}
     {#if !tray}
+      <button class="btn" onclick={composer} title="Composer" aria-label="Composer">
+        <Icon name="package" size="sm" />Composer
+      </button>
       <button
         class="btn sq"
         title="Project settings"
@@ -140,20 +160,16 @@
 
 {#snippet groupActions()}
   {#if count}
-    <button class="btn" onclick={() => run('restart')} {disabled}>
-      <Icon name="rotate-cw" size="sm" />Restart all
+    <button class="btn" onclick={() => run('restart')} title="Restart {project.name}" {disabled}>
+      <Icon name="rotate-cw" size="sm" />Restart
     </button>
-    <button class="btn" onclick={() => run('stop')} {disabled}
-      ><Icon name="square" size="sm" />Stop all</button
+    <button class="btn" onclick={() => run('stop')} title="Stop {project.name}" {disabled}
+      ><Icon name="square" size="sm" />Stop project</button
     >
-  {:else if !missing.length && !snapshot.httpsIssue}
+  {:else if !missing.length && !snapshot.httpsIssue && !issue}
     <button class="btn" onclick={() => run('start', undefined, false, alternative)} {disabled}>
       <Icon name="play" size="sm" />
-      {alternative
-        ? 'Start on ' + alternative
-        : project.mysql && project.postgresql
-          ? 'Start all'
-          : 'Start project'}
+      {alternative ? 'Start on ' + alternative : 'Start project'}
     </button>
   {/if}
 {/snippet}
@@ -164,7 +180,10 @@
 
 {#snippet serviceSwitch(service: Service)}
   {#if !service.running && service.missing}
-    <button class="runtime-link" onclick={setup} aria-label="Set up {serviceNames[service.id]}"
+    <button
+      class="runtime-link"
+      onclick={service.id === 'php' && choosePhp ? editPhp : setup}
+      aria-label="Set up {serviceNames[service.id]}"
       >Set up</button
     >
   {:else}
@@ -217,7 +236,16 @@
       {@render projectControls()}
     </div>
   </section>
-  {#if snapshot.httpsIssue || alternative}
+  {#if issue}
+    <div class="alert" role="alert">
+      <Icon name="triangle-alert" size="lg" />
+      <div class="grow break">{issue}</div>
+      <div class="row">
+        <button class="btn" onclick={() => recheck()} {disabled}>Recheck</button>
+        <button class="btn" onclick={edit} {disabled}>Edit project</button>
+      </div>
+    </div>
+  {:else if snapshot.httpsIssue || alternative}
     <div class="alert" role="alert">
       <Icon name="triangle-alert" size="lg" />
       <div class="grow break">
@@ -231,7 +259,7 @@
         {:else if snapshot.httpsIssue}
           <p>{snapshot.httpsIssue}</p>
         {:else}
-          <p>Use {alternative} to keep the other app running, or edit this project’s port.</p>
+          <p>Use {alternative} to keep the other service running, or edit this project’s port.</p>
         {/if}
       </div>
       <div class="row">
@@ -266,7 +294,20 @@
           {@render serviceLogo(service.id)}
           {name}
         </button>
-        <span class="version ell" title={service.version}>{service.version || '—'}</span>
+        {#if service.id === 'php'}
+          <button
+            class="version version-choice"
+            title={project.phpRuntime?.php || 'Workspace default'}
+            aria-label="Change PHP version for {project.name}"
+            onclick={editPhp}
+            {disabled}
+          >
+            <span class="ell">{service.version === '—' ? 'Choose' : service.version}</span>
+            <Icon name="pencil" size="sm" />
+          </button>
+        {:else}
+          <span class="version ell" title={service.version}>{service.version || '—'}</span>
+        {/if}
         <span class="port" data-empty={!service.port}>
           {#if service.id === 'apache' && project.https}
             <span title="HTTP port {service.port}">{service.port}</span>
@@ -309,6 +350,16 @@
 {/if}
 
 <style>
+  .version-choice {
+    justify-self: start;
+    max-width: 100%;
+    color: var(--accent-ink);
+    gap: 4px;
+    font-size: inherit;
+  }
+  .version-choice:hover .ell {
+    text-decoration: underline;
+  }
   .hero-main .url {
     max-width: 57%;
   }

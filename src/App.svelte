@@ -4,6 +4,7 @@
   import * as api from './api'
   import type { Project, Service, ServiceId, SettingsSection, Snapshot } from './api'
   import {
+    activeServices,
     copy,
     databases,
     errorText,
@@ -12,6 +13,7 @@
     adminUrl,
     templateNames,
     pages,
+    phpLabel,
     projectStatus,
     siteUrl,
     serviceNames,
@@ -32,12 +34,19 @@
   import Logs from './Logs.svelte'
   import Modal from './Modal.svelte'
   import ProjectEditor from './ProjectEditor.svelte'
+  import Projects from './Projects.svelte'
   import RuntimeSettings from './RuntimeSettings.svelte'
 
   type View =
-    | { kind: 'keys' | 'close' | 'switch' | 'pins' | 'about' | 'search' | 'stopWeb' }
+    | { kind: 'keys' | 'close' | 'switch' | 'pins' | 'about' | 'search' | 'stopWeb' | 'stopAll' }
     | { kind: 'created'; id: string }
-    | { kind: 'select' | 'remove' | 'edit'; project: Project; enableMail?: boolean }
+    | {
+        kind: 'remove' | 'edit'
+        project: Project
+        enableMail?: boolean
+        enableDatabase?: 'mysql' | 'postgresql'
+        focusPhp?: boolean
+      }
     | { kind: 'details'; id: ServiceId }
 
   const tray = location.hash === '#tray'
@@ -68,15 +77,21 @@
   let workspace = $state.raw<Snapshot>()
   let task = $state<Progress | null>(null)
   let remoteBusy = $state(false)
-  const pending = $derived(
-    task ??
-      (remoteBusy ? { title: 'Updating', services: workspace?.services.map((s) => s.id) ?? [] } : null),
-  )
-  const disabled = $derived(!!pending)
-  const running = $derived(!!workspace?.services.some((service) => service.running))
+  const pending = $derived(task ?? (remoteBusy ? { title: 'Updating', services: [] } : null))
+  let updateAvailable = $state(false)
+  let updatingApp = $state(false)
+  const disabled = $derived(!!pending || updatingApp)
+  const activeCount = $derived(workspace?.runningProjects.length ?? 0)
+  const running = $derived(activeCount > 0)
   const current = $derived(workspace?.projects.find((p) => p.id === workspace?.selected))
   let page = $state<Page>('Overview')
+  let composerModule = $state.raw<Promise<typeof import('./Composer.svelte')>>()
+  let composerBusy = $state(false)
+  $effect(() => {
+    if (page === 'Composer') composerModule ??= import('./Composer.svelte')
+  })
   let section = $state<SettingsSection>('general')
+  let phpTab = $state<'settings' | 'extensions' | 'xdebug'>('settings')
   let settingsEdited = $state(false)
   let reviewWeb = $state(false)
   let mobileNav = $state(false)
@@ -167,7 +182,7 @@
       const snapshot = await api.snapshot()
       if (id !== refreshId) return
       if (
-        (view?.kind === 'details' || view?.kind === 'created') &&
+        (view?.kind === 'details' || view?.kind === 'created' || view?.kind === 'stopWeb') &&
         snapshot.selected !== workspace?.selected
       )
         dismiss()
@@ -179,7 +194,7 @@
   }
 
   function receive(event: api.Notice) {
-    if (task?.title === 'Creating' && event !== 'busy' && event !== 'changed') return
+    if ((task?.title === 'Creating' || updatingApp) && event !== 'busy' && event !== 'changed') return
     switch (event) {
       case 'busy':
         remoteBusy = true
@@ -242,11 +257,11 @@
     title: string,
     action: () => Promise<Snapshot>,
     onSuccess: () => void = () => {},
-    services: ServiceId[] = [],
+    progress: Omit<Progress, 'title'> = { services: [] },
   ) {
     if (disabled) return
     ++refreshId
-    task = { title, services }
+    task = { title, ...progress }
     error = ''
     try {
       workspace = await action()
@@ -262,8 +277,11 @@
     }
   }
 
-  function openSite() {
-    void request(api.openSite)
+  function openSite(project: Project) {
+    void request(() => api.openSite(project.id))
+  }
+  function editPhp(project: Project) {
+    show({ kind: 'edit', project, focusPhp: true })
   }
   function openAdmin() {
     void request(api.openAdmin)
@@ -280,28 +298,59 @@
 
   function run(action: Action, id?: ServiceId, open = false, port?: number) {
     if (disabled || !workspace || !current) return
+    const project = current
     dismiss()
     const affected = workspace.services
       .filter((s) => {
         const web = s.id === 'apache' || s.id === 'php'
         if (id) return id === 'apache' || id === 'php' ? web : s.id === id
         if (action !== 'start') return s.running
-        return !s.running && (web || (s.id === 'mysql' ? current?.mysql : current?.postgresql))
+        return !s.running && (web || (s.id === 'mysql' ? project.mysql : project.postgresql))
       })
       .map((s) => s.id)
     const phase = { start: 'Starting', stop: 'Stopping', restart: 'Restarting' }[action]
     void update(
       phase,
-      () => api.control(action, id, port),
+      () => api.control(action, id, port, project.id),
       () => {
-        if (open) openSite()
+        if (open) openSite(project)
       },
-      affected,
+      { services: affected, projectId: project.id },
     )
+  }
+
+  function runProject(project: Project, action: 'start' | 'stop') {
+    if (project.id === current?.id) return run(action)
+    void update(
+      action === 'start' ? 'Starting' : 'Stopping',
+      () => api.control(action, undefined, undefined, project.id),
+      undefined,
+      { services: [], projectId: project.id },
+    )
+  }
+
+  function stopAll(confirmed = false) {
+    if (!workspace || disabled || !running) return
+    if (activeCount > 1 && !confirmed) return show({ kind: 'stopAll' })
+    dismiss()
+    void update('Stopping', api.stopAll, () => notify('All services stopped'), {
+      services: workspace.services.filter((s) => s.running).map((s) => s.id),
+      allProjects: true,
+    })
   }
 
   function toggle(service: Service) {
     if (disabled) return
+    if (current && !service.running && service.issue && !service.missing) {
+      if (service.id === 'mysql' || service.id === 'postgresql') {
+        if (tray) return go('Overview')
+        return show({ kind: 'edit', project: current, enableDatabase: service.id })
+      }
+      if (service.id === 'php' || !workspace?.alternative) {
+        if (tray) return go('Overview')
+        return show({ kind: 'edit', project: current })
+      }
+    }
     if (!service.running && service.missing) return go('Settings', 'runtimes')
     if (service.id === 'apache' || service.id === 'php') {
       if (service.running) return show({ kind: 'stopWeb' })
@@ -316,25 +365,21 @@
     run(service.running ? 'stop' : 'start', service.id)
   }
 
-  function select(project: Project, confirmed = false) {
+  function select(project: Project) {
     if (disabled) return
+    const destination = page === 'Composer' && (!view || view.kind === 'switch') ? 'Composer' : 'Overview'
     if (current?.id === project.id) {
       dismiss()
-      if (!tray) go('Overview')
+      if (!tray) go(destination)
       return
     }
-    if (running && !confirmed) return show({ kind: 'select', project })
     dismiss()
     void update(
       'Switching',
-      async () => {
-        if (running) await api.control('stop')
-        return api.selectProject(project.id)
-      },
+      () => api.selectProject(project.id),
       () => {
-        if (!tray) go('Overview')
+        if (!tray) go(destination)
       },
-      workspace?.services.filter((s) => s.running).map((s) => s.id),
     )
   }
 
@@ -342,7 +387,7 @@
     void update(
       'Saving',
       async () => {
-        if (stopFirst) await api.control('stop')
+        if (stopFirst && project.id) await api.control('stop', undefined, undefined, project.id)
         return api.saveProject(project)
       },
       () => {
@@ -355,10 +400,10 @@
     )
   }
 
-  async function createTemplate(request: api.CreateTemplate, stopFirst: boolean) {
+  async function createTemplate(request: api.CreateTemplate) {
     await update(
       'Creating',
-      () => api.createTemplate(request, stopFirst),
+      () => api.createTemplate(request),
       () => {
         go('Overview')
         if (workspace) show({ kind: 'created', id: workspace.selected })
@@ -370,7 +415,9 @@
     void update(
       'Removing',
       async () => {
-        if (running && current?.id === project.id) await api.control('stop')
+        if (workspace && activeServices(project, workspace)) {
+          await api.control('stop', undefined, undefined, project.id)
+        }
         return api.removeProject(project.id)
       },
       () => {
@@ -388,13 +435,13 @@
     if (!tray && workspace && !disabled) show({ kind: 'edit', project: newProject(workspace) })
   }
 
-  async function install(id: ServiceId) {
-    if (disabled || running) return
+  async function install(id: ServiceId, version?: string) {
+    if (disabled || (running && !(id === 'php' && version))) return
     await update(
       'Installing',
-      () => api.installPackage(id),
-      () => notify(serviceNames[id] + ' installed'),
-      [id],
+      () => api.installPackage(id, version),
+      () => notify([serviceNames[id], version, 'installed'].filter(Boolean).join(' ')),
+      { services: [id] },
     )
   }
 
@@ -406,7 +453,7 @@
     }
     if (view?.kind === 'close') return
     rememberTray = false
-    if (running || disabled || settingsEdited) show({ kind: 'close' })
+    if (running || disabled || settingsEdited || composerBusy) show({ kind: 'close' })
     else void request(api.quit)
   }
 
@@ -475,10 +522,12 @@
       'General settings',
       'launch at login startup auto start services start minimized system tray sign-in appearance theme pinned window behavior minimize on close close to tray close to the system tray menu bar keep running in background',
     ],
-    ['runtimes', 'Runtime updates', 'install versions binaries advanced paths'],
+    ['runtimes', 'Runtime updates', 'install php versions legacy php 5.6 php 7 joomla 3 binaries advanced paths'],
     ['web', 'Domains & HTTPS', 'ssl tls certificate hosts trust ports'],
     ['apache', 'Apache settings', 'http timeout keep alive log level front controller'],
     ['php', 'PHP settings', 'debug memory limit upload post input timeout opcache errors'],
+    ['extensions', 'PHP extensions', 'enable disable modules curl zip gd intl mbstring mysqli pdo'],
+    ['xdebug', 'Xdebug', 'php step debugger breakpoints ide phpstorm vs code trigger'],
     ['mysql', 'MySQL settings', 'database port slow query packet buffer pool connections'],
     ['postgresql', 'PostgreSQL settings', 'postgres database port slow query memory buffers connections'],
   ] as const
@@ -497,18 +546,29 @@
         icon: 'server',
         run: () => show({ kind: 'details', id }),
       })),
-      ...nav.map((name) => ({ label: name, type: 'Page', icon: pages[name], run: () => go(name) })),
+      ...nav.map((name) => ({
+        label: name,
+        type: 'Page',
+        icon: pages[name],
+        address: name === 'Composer' ? 'php dependencies install update require packages autoload audit' : '',
+        run: () => go(name),
+      })),
       ...preferences.map(([target, label, address]) => ({
         label,
         address,
         type: 'Settings',
         icon: 'sliders-horizontal',
-        run: () => go('Settings', target),
+        run: () => {
+          if (target === 'extensions' || target === 'xdebug' || target === 'php') {
+            phpTab = target === 'php' ? 'settings' : target
+            go('Settings', 'php')
+          } else go('Settings', target)
+        },
       })),
       {
         label: 'About LiteAMP',
         type: 'App',
-        address: 'github repository version',
+        address: 'github repository version check for updates update liteamp',
         icon: 'circle-help',
         run: () => show({ kind: 'about' }),
       },
@@ -550,12 +610,14 @@
     setupWeb={() => go('Settings', 'web')}
     recheck={refresh}
     edit={() => show({ kind: 'edit', project })}
+    editPhp={() => editPhp(project)}
     switchProject={() => show({ kind: 'switch' })}
     details={(id) => show({ kind: 'details', id })}
-    {openSite}
+    openSite={() => openSite(project)}
     {openAdmin}
     {copyUrl}
     {terminal}
+    composer={() => go('Composer')}
     {run}
     {toggle}
   />
@@ -584,6 +646,11 @@
         <div class="row">
           <img src="/assets/mark.svg" width="25" height="25" alt="" />
           <h1>LiteAMP</h1>
+          {#if activeCount > 1}
+            <button class="active-count" onclick={() => show({ kind: 'switch' })} {disabled}>
+              {activeCount} running
+            </button>
+          {/if}
         </div>
         <div class="row">
           {#if project.mail || data.mailCount}
@@ -639,7 +706,13 @@
             onclick={() => go(item)}
           >
             <Icon name={pages[item]} />{item}
-            {#if item === 'Mail'}
+            {#if item === 'Projects' && activeCount}
+              <span class="active-count" aria-label="{activeCount} running">
+                <span class="pip"></span>{activeCount}
+              </span>
+            {:else if item === 'Composer' && composerBusy}
+              <span class="composer-running" role="status" aria-label="Composer running"></span>
+            {:else if item === 'Mail'}
               {#if data.mailCount}
                 <span class="mail-count">{data.mailCount}</span>
               {:else if data.mailRunning}
@@ -660,11 +733,18 @@
           >
         </div>
         {#each data.projects.filter((p) => p.pinned) as p (p.id)}
-          <button class="project-item" onclick={() => select(p)} title={p.name} {disabled}>
+          <button
+            class="project-item"
+            aria-current={p.id === project.id ? 'true' : undefined}
+            onclick={() => select(p)}
+            title={p.name}
+            {disabled}
+          >
             <Avatar project={p} />
             <span class="grow ell">{p.name}</span>
-            {#if p.id === project.id && running}<span role="img" class="pip" aria-label="Running"
-              ></span>{/if}
+            {#if activeServices(p, data)}
+              <span role="img" class="pip" aria-label="Running"></span>
+            {/if}
           </button>
         {:else}
           <button class="project-item" onclick={() => show({ kind: 'pins' })}>Pin a project</button>
@@ -683,9 +763,14 @@
         <button class="nav-item" onclick={() => show({ kind: 'keys' })}
           ><Icon name="keyboard" />Keyboard shortcuts</button
         >
-        <button class="nav-item" onclick={() => show({ kind: 'about' })}
-          ><Icon name="circle-help" />About LiteAMP</button
-        >
+        <button class="nav-item" onclick={() => show({ kind: 'about' })}>
+          <Icon name="circle-help" />About LiteAMP
+          {#if updateAvailable}
+            <span class="update-available" role="img" aria-label="Update available" title="Update available">
+              <Icon name="download" size="sm" />
+            </span>
+          {/if}
+        </button>
       </div>
     </aside>
     <main>
@@ -737,44 +822,17 @@
         </div>
         <LogList logs={data.logs.slice(0, 3)} />
       {:else if page === 'Projects'}
-        <p class="subhead">Manage local projects and the services they use.</p>
-        <div class="panel">
-          {#each data.projects as p (p.id)}
-            <div class="item">
-              <Avatar project={p} />
-              <div class="grow">
-                <h3><button class="break" onclick={() => select(p)} {disabled}>{p.name}</button></h3>
-                <div class="meta break">{p.root}</div>
-                <div class="meta break site">{siteUrl(p)}</div>
-                <div class="meta">
-                  PHP{p.mysql ? ' · MySQL' : ''}{p.postgresql ? ' · PostgreSQL' : ''}{p.mail
-                    ? ' · Mail'
-                    : ''}
-                </div>
-              </div>
-              <Badge {...projectStatus(p, data, pending)} />
-              <div class="row">
-                <button
-                  class="icon-btn"
-                  aria-label={p.pinned ? 'Unpin ' + p.name : 'Pin ' + p.name}
-                  onclick={() => pin(p)}
-                  {disabled}
-                >
-                  <Icon name={p.pinned ? 'pin-off' : 'pin'} size="sm" />
-                </button>
-                <button
-                  class="icon-btn"
-                  aria-label="Edit {p.name}"
-                  onclick={() => show({ kind: 'edit', project: p })}
-                  {disabled}
-                >
-                  <Icon name="settings-2" size="sm" />
-                </button>
-                <button class="btn" onclick={() => select(p)} {disabled}>Manage</button>
-              </div>
-            </div>
-          {/each}
-        </div>
+        <Projects
+          snapshot={data}
+          {pending}
+          {openSite}
+          {select}
+          {pin}
+          {editPhp}
+          {runProject}
+          edit={(project) => show({ kind: 'edit', project })}
+          stopAll={() => stopAll()}
+        />
       {:else if page === 'Databases'}
         <p class="subhead break">Manage database connections for <strong>{project.name}</strong>.</p>
         <div class="panel">
@@ -791,7 +849,9 @@
                       ? 'Running'
                       : missing
                         ? 'Missing'
-                        : 'Stopped'}
+                        : service.issue
+                          ? 'Check port'
+                          : 'Stopped'}
                   </div>
                   <div class="meta">
                     {project[id] ? 'Starts with the project' : 'Start to include in this project'}
@@ -808,9 +868,9 @@
                     {disabled}
                   >
                     <Icon
-                      name={service.running ? 'square' : missing ? 'package' : 'play'}
+                      name={service.running ? 'square' : missing ? 'package' : service.issue ? 'settings-2' : 'play'}
                       size="sm"
-                    />{service.running ? 'Stop' : missing ? 'Set up' : 'Start'}
+                    />{service.running ? 'Stop' : missing ? 'Set up' : service.issue ? 'Edit port' : 'Start'}
                   </button>
                 </div>
               </div>
@@ -842,38 +902,61 @@
       {:else if page === 'Logs'}
         <Logs entries={data.logs} save={(text) => request(() => api.exportLogs(text))} />
       {/if}
+      {#if composerModule}
+        <div hidden={page !== 'Composer'}>
+          {#await composerModule}
+            <p class="meta" role="status">Opening Composer…</p>
+          {:then { default: Composer }}
+            <Composer
+              snapshot={data}
+              {project}
+              {disabled}
+              active={page === 'Composer'}
+              bind:working={composerBusy}
+              switchProject={() => show({ kind: 'switch' })}
+              editPhp={() => editPhp(project)}
+              runtimes={() => go('Settings', 'runtimes')}
+              extensions={() => { phpTab = 'extensions'; go('Settings', 'php') }}
+              {notify}
+            />
+          {:catch err}
+            <p class="alert break" role="alert">{errorText(err)}</p>
+          {/await}
+        </div>
+      {/if}
       {#if page === 'Settings' || settingsEdited}
         <div hidden={page !== 'Settings'}>
-          {#key JSON.stringify(data.settings)}
-            <RuntimeSettings
-              bind:section
-              bind:hasEdits={settingsEdited}
-              {project}
-              trayAvailable={data.tray}
-              launch={data.launch}
-              {saveLaunch}
-              editServices={() => show({ kind: 'edit', project })}
-              {theme}
-              {setTheme}
-              managePins={() => show({ kind: 'pins' })}
-              about={() => show({ kind: 'about' })}
-              platform={data.platform}
-              settings={data.settings}
-              {disabled}
-              {running}
-              installing={task?.title === 'Installing' ? task.services[0] : undefined}
-              {install}
-              stop={() => run('stop')}
-              save={(settings) =>
-                update(
-                  'Saving',
-                  () => api.saveSettings(settings),
-                  () => notify('Runtime settings saved'),
-                )}
-            >
-              {#snippet localWeb()}{@render renderWebSettings(data, project)}{/snippet}
-            </RuntimeSettings>
-          {/key}
+          <RuntimeSettings
+            bind:section
+            bind:phpTab
+            snapshot={data}
+            bind:hasEdits={settingsEdited}
+            {project}
+            trayAvailable={data.tray}
+            launch={data.launch}
+            {saveLaunch}
+            editServices={() => show({ kind: 'edit', project })}
+            {theme}
+            {setTheme}
+            managePins={() => show({ kind: 'pins' })}
+            composer={() => go('Composer')}
+            about={() => show({ kind: 'about' })}
+            platform={data.platform}
+            settings={data.settings}
+            {disabled}
+            {running}
+            installing={task?.title === 'Installing' ? task.services[0] : undefined}
+            {install}
+            stop={() => stopAll()}
+            save={(settings) =>
+              update(
+                'Saving',
+                () => api.saveSettings(settings),
+                () => notify('Runtime settings saved'),
+              )}
+          >
+            {#snippet localWeb()}{@render renderWebSettings(data, project)}{/snippet}
+          </RuntimeSettings>
         </div>
       {/if}
     </main>
@@ -884,6 +967,8 @@
       <ProjectEditor
         project={p}
         enableMail={view.enableMail}
+        enableDatabase={view.enableDatabase}
+        focusPhp={view.focusPhp}
         snapshot={data}
         {disabled}
         {dismiss}
@@ -934,7 +1019,7 @@
             <button class="btn primary" onclick={() => go('Settings', 'web')}>Finish setup</button>
           {:else if ready}
             {#if admin}<button class="btn" onclick={openAdmin} {disabled}>Open admin</button>{/if}
-            <button class="btn primary" onclick={openSite} {disabled}>Open site</button>
+            <button class="btn primary" onclick={() => openSite(project)} {disabled}>Open site</button>
           {:else}
             <button class="btn primary" onclick={() => run('start', undefined, true)} {disabled}
               >Start &amp; open</button
@@ -971,7 +1056,10 @@
               {disabled}
             >
               <Avatar project={p} />
-              <span class="grow ell">{p.name}<span class="meta ell">{p.root}</span></span>
+              <span class="grow ell">
+                {p.name}
+                <span class="meta ell">{phpLabel(p, data)} · {siteUrl(p)}</span>
+              </span>
               {#if pinning}
                 <Icon name={p.pinned ? 'check' : 'plus'} size="sm" />
               {:else}
@@ -991,25 +1079,25 @@
           {/if}
         </div>
       </Modal>
-    {:else if view?.kind === 'select'}
-      {@const p = view.project}
-      <Modal title={'Switch to ' + p.name + '?'} {dismiss}>
-        <p class="break">
-          LiteAMP will stop the services running for {project.name}. Your files and databases will stay in
-          place.
-        </p>
+    {:else if view?.kind === 'stopAll'}
+      <Modal title="Stop all projects?" {dismiss}>
+        <p>LiteAMP will stop the web servers, mail testers and databases for these projects.</p>
+        <div class="box">
+          {#each data.projects.filter((p) => activeServices(p, data)) as p (p.id)}
+            <div class="info-row"><Avatar project={p} /><span class="grow break">{p.name}</span></div>
+          {/each}
+        </div>
         <div class="dialog-bottom">
           <button class="btn" onclick={dismiss}>Cancel</button>
-          <button class="btn primary" onclick={() => select(p, true)} {disabled}>Stop &amp; switch</button
-          >
+          <button class="btn primary" onclick={() => stopAll(true)} {disabled}>Stop all projects</button>
         </div>
       </Modal>
     {:else if view?.kind === 'remove'}
       {@const p = view.project}
-      {@const stopFirst = running && p.id === project.id}
+      {@const stopFirst = !!activeServices(p, data)}
       <Modal title={'Remove ' + p.name + '?'} {dismiss}>
         <p>
-          {stopFirst ? 'LiteAMP will stop the running services first. ' : ''}Only the shortcut will be
+          {stopFirst ? 'LiteAMP will stop this project’s services first. ' : ''}Only the shortcut will be
           removed. Your project files and database data will stay on disk.
         </p>
         {#if p.host.endsWith('.test')}
@@ -1043,7 +1131,9 @@
       {@const trayName = data.platform === 'macos' ? 'menu bar' : 'system tray'}
       <Modal title="Close LiteAMP?" {dismiss} locked={hidingDashboard}>
         <p>
-          {rememberTray
+          {composerBusy && !rememberTray
+            ? 'Composer is still running. Wait for it to finish or stop it on the Composer page before quitting.'
+            : rememberTray
             ? `Services will keep running. To exit LiteAMP, choose Stop & Quit from the ${trayName} menu.`
             : disabled
               ? 'Wait for the current operation to finish before quitting.'
@@ -1081,7 +1171,7 @@
               class:primary={!settingsEdited}
               class:danger={settingsEdited}
               onclick={() => request(api.quit)}
-              disabled={disabled || hidingDashboard}>{settingsEdited ? 'Discard & quit' : 'Stop & quit'}</button
+              disabled={disabled || composerBusy || hidingDashboard}>{settingsEdited ? 'Discard & quit' : 'Stop & quit'}</button
             >
           {/if}
         </div>
@@ -1096,8 +1186,6 @@
           {/each}
         </div>
       </Modal>
-    {:else if view?.kind === 'about'}
-      <About {dismiss} platform={data.platform} />
     {:else if view?.kind === 'search'}
       <Modal title="Search workspace" {dismiss}>
         <label class="search-row">
@@ -1126,6 +1214,20 @@
       </Modal>
     {/if}
   </div>
+  {#if !tray}
+    <About
+      open={view?.kind === 'about'}
+      {dismiss}
+      {refresh}
+      {disabled}
+      {settingsEdited}
+      {composerBusy}
+      {running}
+      platform={data.platform}
+      bind:available={updateAvailable}
+      bind:updating={updatingApp}
+    />
+  {/if}
 {:else}
   <div class="blank startup">
     <img src="/assets/mark.svg" width="45" height="45" alt="" />
@@ -1150,6 +1252,18 @@
 {#if notice && !view}<div id="notice" role="status">{notice}</div>{/if}
 
 <style>
+  .update-available {
+    margin-left: auto;
+    border-radius: 50%;
+    background: var(--tint);
+    color: var(--accent-ink);
+    padding: 4px;
+    display: inline-flex;
+  }
+  .update-available :global(.icon) {
+    width: 15px;
+    height: 15px;
+  }
   .created code {
     user-select: text;
   }
@@ -1171,6 +1285,14 @@
   .mail-on {
     color: var(--green);
   }
+  .composer-running {
+    margin-left: auto;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--accent);
+    animation: pulse 0.67s infinite alternate;
+  }
   .mail-count {
     background: var(--tint);
     color: var(--accent-ink);
@@ -1184,8 +1306,28 @@
   .nav-item.active .mail-count {
     background: var(--surface);
   }
-  .site {
+  .project-item[aria-current] {
     color: var(--accent-ink);
-    user-select: text;
+    background: var(--subtle);
+    font-weight: 620;
+  }
+  .active-count {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    margin-left: auto;
+    padding: 3px 8px;
+    font-size: 0.76rem;
+    line-height: 1.5;
+    color: var(--green);
+    background: var(--green-bg);
+    border-radius: 20px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  @media (max-width: 390px) {
+    .tray-heading .active-count {
+      display: none;
+    }
   }
 </style>

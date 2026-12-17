@@ -10,10 +10,10 @@ use std::{
     collections::{HashMap, VecDeque},
     env, fs,
     path::{Path, PathBuf},
-    process::Command,
     time::{SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
+mod php_extensions;
 pub(crate) mod templates;
 
 #[derive(Copy, Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -49,7 +49,19 @@ pub struct Service {
     pub issue: Option<String>,
 }
 #[derive(Serialize)]
+pub struct RunningProject {
+    pub id: String,
+    pub web: bool,
+    pub mysql: bool,
+    pub postgresql: bool,
+}
+
+#[derive(Serialize)]
 pub struct Snapshot {
+    #[serde(rename = "runningProjects")]
+    pub running_projects: Vec<RunningProject>,
+    #[serde(rename = "phpVersions")]
+    pub php_versions: Vec<crate::PhpVersion>,
     pub projects: Vec<Project>,
     pub selected: String,
     pub settings: Settings,
@@ -132,15 +144,34 @@ struct Targets {
     pg: bool,
 }
 
-pub struct Manager {
-    pub(crate) home: PathBuf,
-    pub(crate) cfg: Config,
+#[derive(Default)]
+struct Stack {
     web: Option<WebServer>,
     smtp: Option<MailServer>,
-    inboxes: VecDeque<(String, Inbox)>,
     latest_mail: Option<String>,
     mysql: Option<DbServer>,
     pg: Option<DbServer>,
+}
+
+impl Stack {
+    fn targets(&self) -> Targets {
+        Targets {
+            web: self.web.is_some(),
+            mysql: self.mysql.is_some(),
+            pg: self.pg.is_some(),
+        }
+    }
+    fn active(&self) -> bool {
+        self.web.is_some() || self.mysql.is_some() || self.pg.is_some() || self.smtp.is_some()
+    }
+}
+
+pub struct Manager {
+    pub(crate) home: PathBuf,
+    pub(crate) cfg: Config,
+    stacks: HashMap<String, Stack>,
+    router: crate::router::Router,
+    inboxes: VecDeque<(String, Inbox)>,
     logs: HashMap<String, VecDeque<Log>>,
     launch_handled: bool,
     launch_error: Option<String>,
@@ -167,12 +198,9 @@ impl Manager {
         let mut m = Self {
             home,
             cfg,
-            web: None,
-            smtp: None,
+            stacks: HashMap::new(),
+            router: Default::default(),
             inboxes: VecDeque::new(),
-            latest_mail: None,
-            mysql: None,
-            pg: None,
             logs: HashMap::new(),
             launch_handled: false,
             launch_error: None,
@@ -184,7 +212,11 @@ impl Manager {
     }
 
     pub(crate) fn record(&mut self, source: &'static str, text: impl Into<String>) {
-        let events = self.logs.entry(self.cfg.selected.clone()).or_default();
+        self.record_for(&self.cfg.selected.clone(), source, text)
+    }
+
+    fn record_for(&mut self, id: &str, source: &'static str, text: impl Into<String>) {
+        let events = self.logs.entry(id.to_owned()).or_default();
         let at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -198,15 +230,36 @@ impl Manager {
     }
 
     pub fn running(&self) -> bool {
-        self.web.is_some() || self.mysql.is_some() || self.pg.is_some() || self.smtp.is_some()
+        !self.stacks.is_empty()
+    }
+
+    fn targets(&self, id: &str) -> Targets {
+        self.stacks.get(id).map(Stack::targets).unwrap_or_default()
+    }
+
+    fn inbox_for(&self, id: &str) -> Option<&Inbox> {
+        self.inboxes
+            .iter()
+            .find(|(key, _)| key == id)
+            .map(|(_, inbox)| inbox)
     }
 
     fn inbox(&self) -> Option<&Inbox> {
-        self.inboxes
-            .iter()
-            .find(|(key, _)| key == &self.cfg.selected)
-            .map(|(_, inbox)| inbox)
+        self.inbox_for(&self.cfg.selected)
     }
+
+    // Keep all live inboxes reachable, plus at most four inactive ones.
+    fn prune_inboxes(&mut self) {
+        let mut idle = 0;
+        self.inboxes.retain(|(id, _)| {
+            if self.stacks.get(id).is_some_and(|s| s.smtp.is_some()) {
+                return true;
+            }
+            idle += 1;
+            idle <= 4
+        });
+    }
+
     pub fn mail_list(&self) -> Vec<MailSummary> {
         self.inbox().map(Inbox::list).unwrap_or_default()
     }
@@ -229,63 +282,87 @@ impl Manager {
 
     pub fn reconcile(&mut self) -> bool {
         let mut changed = false;
-        if self.web.as_mut().is_some_and(|s| !s.is_running()) {
-            self.web = None;
-            self.smtp = None;
-            self.record(
-                "Apache",
-                "The web server exited unexpectedly. Check the runtime settings and error log.",
-            );
-            changed = true;
-        }
-        if self.smtp.as_ref().is_some_and(|s| !s.is_running()) {
-            self.smtp = None;
-            // Avoid handing PHP mail to an unrelated program that takes over the port.
-            self.web = None;
-            self.record(
-                "Mail",
-                "SMTP capture stopped unexpectedly. The web server was stopped too.",
-            );
-            changed = true;
-        }
-        if self.smtp.is_some() {
-            let latest = self.inbox().and_then(Inbox::latest_id);
-            if self.latest_mail != latest {
-                self.latest_mail = latest;
-                changed = true;
+        let mut events = Vec::new();
+        for (id, stack) in &mut self.stacks {
+            if stack.web.as_mut().is_some_and(|s| !s.is_running()) {
+                stack.web = None;
+                stack.smtp = None;
+                events.push((
+                    id.clone(),
+                    "Apache",
+                    "The web server exited unexpectedly. Check the runtime settings and error log.",
+                ));
+            }
+            if stack.smtp.as_ref().is_some_and(|s| !s.is_running()) {
+                // Don't allow PHP to deliver to a process taking over the SMTP port.
+                stack.smtp = None;
+                stack.web = None;
+                events.push((
+                    id.clone(),
+                    "Mail",
+                    "SMTP capture stopped unexpectedly. The web server was stopped too.",
+                ));
+            }
+            if stack.smtp.is_some() {
+                let latest = self
+                    .inboxes
+                    .iter()
+                    .find(|(key, _)| key == id)
+                    .and_then(|(_, inbox)| inbox.latest_id());
+                if stack.latest_mail != latest {
+                    stack.latest_mail = latest;
+                    changed = true;
+                }
+            }
+            for (source, db) in [("MySQL", &mut stack.mysql), ("PostgreSQL", &mut stack.pg)] {
+                if db.as_mut().is_some_and(|s| !s.is_running()) {
+                    *db = None;
+                    events.push((id.clone(), source, "Database process exited unexpectedly."));
+                }
             }
         }
-        for id in [ServiceId::Mysql, ServiceId::Postgresql] {
-            let db = if id == ServiceId::Mysql {
-                &mut self.mysql
-            } else {
-                &mut self.pg
-            };
-            if db.as_mut().is_some_and(|s| !s.is_running()) {
-                *db = None;
-                self.record(id.name(), "Database process exited unexpectedly.");
-                changed = true;
+        if !events.is_empty() {
+            self.stacks.retain(|_, s| s.active());
+            self.prune_inboxes();
+            for (id, source, message) in events {
+                self.record_for(&id, source, message);
             }
+            changed = true;
         }
         changed
     }
 
     pub fn snapshot(&mut self) -> Snapshot {
         self.reconcile();
-        let s = &self.cfg.settings;
         let p = self.cfg.current();
-        let conflict = self.web.is_none() && !free(p.port);
+        let active = self.targets(&p.id);
+        let s = &p.settings(&self.cfg.settings);
+        let mut php_versions = self.php_versions();
+        for (id, stack) in &self.stacks {
+            if let (Some(web), Ok(project)) = (&stack.web, self.cfg.project(id)) {
+                let effective = project.settings(&self.cfg.settings);
+                if let Some(item) = php_versions
+                    .iter_mut()
+                    .find(|item| item.php == effective.php && item.fpm == effective.fpm)
+                {
+                    item.version.clone_from(&web.php_version);
+                }
+            }
+        }
+        let conflict = !active.web && !self.router.available(p.port, &p.host);
         let services = ServiceId::ALL
             .into_iter()
             .map(|id| {
                 let (running, port) = match id {
-                    ServiceId::Apache => (self.web.is_some(), Some(p.port)),
-                    ServiceId::Php => (self.web.is_some(), None),
-                    ServiceId::Mysql => (self.mysql.is_some(), Some(s.mysql_port)),
-                    ServiceId::Postgresql => (self.pg.is_some(), Some(s.postgres_port)),
+                    ServiceId::Apache => (active.web, Some(p.port)),
+                    ServiceId::Php => (active.web, None),
+                    ServiceId::Mysql => (active.mysql, Some(s.mysql_port)),
+                    ServiceId::Postgresql => (active.pg, Some(s.postgres_port)),
                 };
                 let path = id.path(s);
-                let issue = if !Path::new(path).is_file() {
+                let issue = if id == ServiceId::Php && p.php_runtime.as_ref().is_some_and(|runtime| runtime.validate().is_err()) {
+                    Some("This project's PHP build is unavailable. Choose another in Project settings.".into())
+                } else if !Path::new(path).is_file() {
                     Some(format!(
                         "Set up {} in Settings before starting this service.",
                         id.name()
@@ -294,7 +371,9 @@ impl Manager {
                     Some("Select the PHP-FPM executable in Settings.".into())
                 } else if id == ServiceId::Apache && !Path::new(&p.root).is_dir() {
                     Some("The document root is missing. Edit the project to locate it.".into())
-                } else if !running && port.is_some_and(|n| !free(n)) {
+                } else if id == ServiceId::Apache && !running && p.mail && !free(p.mail_port) {
+                    Some(format!("SMTP port {} is busy. Choose a different mail port in Project settings.",p.mail_port))
+                } else if !running && (if id == ServiceId::Apache {conflict} else {port.is_some_and(|n| !free(n))}) {
                     Some(format!(
                         "Port {} is busy. Choose another port.",
                         port.unwrap()
@@ -306,7 +385,12 @@ impl Manager {
                     || (id == ServiceId::Php && cfg!(unix) && !Path::new(&s.fpm).is_file());
                 Service {
                     id,
-                    version: known_version(path),
+                    version: if id == ServiceId::Php {
+                        php_versions.iter().find(|item| item.php == s.php && item.fpm == s.fpm)
+                            .map(|v| v.version.clone()).unwrap_or_else(|| crate::php_versions::php_version(path))
+                    } else {
+                        known_version(path)
+                    },
                     running,
                     port,
                     issue,
@@ -317,16 +401,33 @@ impl Manager {
         Snapshot {
             projects: self.cfg.projects.clone(),
             selected: p.id.clone(),
-            settings: s.clone(),
+            settings: self.cfg.settings.clone(),
+            php_versions,
+            running_projects: self
+                .cfg
+                .projects
+                .iter()
+                .filter_map(|p| {
+                    let stack = self.stacks.get(&p.id)?;
+                    let t = stack.targets();
+                    Some(RunningProject {
+                        id: p.id.clone(),
+                        web: t.web,
+                        mysql: t.mysql,
+                        postgresql: t.pg,
+                    })
+                })
+                .collect(),
             launch: self.cfg.launch,
             launch_error: self.launch_error.clone(),
             web_setup: self.web_setup(),
-            https_issue: if p.https && self.web.is_none() && !free(p.https_port) {
+            https_issue: if p.https && !active.web && !self.router.available(p.https_port, &p.host)
+            {
                 Some(format!("HTTPS port {} is busy or restricted. Free the port or edit this project to choose another.",p.https_port))
             } else {
                 None
             },
-            mail_running: self.smtp.is_some(),
+            mail_running: self.stacks.get(&p.id).is_some_and(|s| s.smtp.is_some()),
             mail_count: self.inbox().map(Inbox::len).unwrap_or(0),
             services,
             alternative: if conflict {
@@ -385,15 +486,16 @@ impl Manager {
         if !self.cfg.launch.start_services {
             return Ok(());
         }
-        self.run_action(Action::Start, None, None).map_err(|error| {
-            let message = format!(
-                "Automatic startup failed for {}. {error}",
-                self.cfg.current().name
-            );
-            self.launch_error = Some(message.clone());
-            self.record("LiteAMP", message.clone());
-            message
-        })
+        self.run_action(&self.cfg.selected.clone(), Action::Start, None, None)
+            .map_err(|error| {
+                let message = format!(
+                    "Automatic startup failed for {}. {error}",
+                    self.cfg.current().name
+                );
+                self.launch_error = Some(message.clone());
+                self.record("LiteAMP", message.clone());
+                message
+            })
     }
 
     pub fn save_settings(&mut self, settings: Settings) -> Result<(), String> {
@@ -406,7 +508,7 @@ impl Manager {
         Ok(())
     }
     pub fn select(&mut self, id: String) -> Result<(), String> {
-        self.require_stopped()?;
+        self.cfg.project(&id)?;
         let mut cfg = self.cfg.clone();
         cfg.selected = id;
         self.commit(cfg)?;
@@ -432,6 +534,7 @@ impl Manager {
         Ok(real)
     }
     pub fn save_project(&mut self, mut p: Project) -> Result<(), String> {
+        self.reconcile();
         let mut cfg = self.cfg.clone();
         p.name = p.name.trim().to_string();
         p.host = p.host.trim().to_ascii_lowercase();
@@ -441,8 +544,19 @@ impl Manager {
         }) {
             return Err("This folder already belongs to a project.".into());
         }
+        if let Some(runtime) = &p.php_runtime {
+            if cfg
+                .projects
+                .iter()
+                .find(|old| old.id == p.id)
+                .and_then(|old| old.php_runtime.as_ref())
+                != Some(runtime)
+            {
+                runtime.validate()?;
+            }
+        }
+        let mut reload_php = None;
         if p.id.is_empty() {
-            self.require_stopped()?;
             p.template = None;
             p.admin_user.clear();
             p.id = if let Some(i) = cfg
@@ -453,6 +567,9 @@ impl Manager {
                 let previous = cfg.archived.remove(i);
                 p.template = previous.template;
                 p.admin_user = previous.admin_user;
+                p.php_runtime = p.php_runtime.or(previous.php_runtime);
+                p.mysql_port = p.mysql_port.or(previous.mysql_port);
+                p.postgres_port = p.postgres_port.or(previous.postgres_port);
                 previous.id
             } else {
                 Uuid::new_v4().simple().to_string()
@@ -470,8 +587,10 @@ impl Manager {
             if previous.host != p.host && crate::domains::mapping(&previous.host)?.owned {
                 return Err("Disconnect the old domain in Settings before changing it.".into());
             }
-            if p.id == cfg.selected
-                && (p.port != previous.port
+            if self.stacks.contains_key(&p.id)
+                && (p.mysql_port != previous.mysql_port
+                    || p.postgres_port != previous.postgres_port
+                    || p.port != previous.port
                     || p.root != previous.root
                     || p.host != previous.host
                     || p.https != previous.https
@@ -481,14 +600,51 @@ impl Manager {
                     || p.mysql != previous.mysql
                     || p.postgresql != previous.postgresql)
             {
-                self.require_stopped()?;
+                return Err(
+                    "Stop this project's services before changing its configuration.".into(),
+                );
+            }
+            if p.php_runtime != previous.php_runtime && self.targets(&p.id).web {
+                reload_php = Some(p.id.clone());
             }
             *previous = p;
+        }
+        if let Some(id) = reload_php {
+            return self.switch_php(&id, cfg);
         }
         self.commit(cfg)?;
         self.record("LiteAMP", "Project list saved.");
         Ok(())
     }
+    // Keep the site's database sessions and all other stacks alive. Only
+    // persist the new pin after its Apache/PHP readiness probe succeeds.
+    fn switch_php(&mut self, id: &str, next: Config) -> Result<(), String> {
+        next.validate()?;
+        let web = Targets {
+            web: true,
+            ..Default::default()
+        };
+        self.stop_targets(id, web)?;
+        let previous = std::mem::replace(&mut self.cfg, next);
+        let result = self
+            .start_targets(id, web, None)
+            .and_then(|_| self.cfg.persist(&self.home));
+        if let Err(error) = result {
+            let shutdown = self.stop_targets(id, web);
+            self.cfg = previous;
+            if let Err(reason) = shutdown.and_then(|_| self.start_targets(id, web, None)) {
+                return Err(format!(
+                    "{error} Could not restart the previous PHP build. {reason}"
+                ));
+            }
+            return Err(format!(
+                "{error} The site is running with its previous PHP build."
+            ));
+        }
+        self.record_for(id, "PHP", "PHP version changed. Web server restarted.");
+        Ok(())
+    }
+
     pub fn remove(&mut self, id: String) -> Result<(), String> {
         let mut cfg = self.cfg.clone();
         if cfg.projects.len() == 1 {
@@ -505,9 +661,11 @@ impl Manager {
                     .into(),
             );
         }
+        if self.stacks.contains_key(&id) {
+            return Err("Stop this project's services before removing it.".into());
+        }
         cfg.archived.push(cfg.projects.remove(idx));
         if cfg.selected == id {
-            self.require_stopped()?;
             cfg.selected = cfg.projects[0].id.clone();
         }
         self.commit(cfg)?;
@@ -547,10 +705,11 @@ impl Manager {
         Ok(path)
     }
     pub fn credentials(&self, id: ServiceId) -> Result<Credentials, String> {
-        let s = &self.cfg.settings;
+        let s = self.cfg.current().settings(&self.cfg.settings);
+        let active = self.targets(&self.cfg.selected);
         let (engine, port) = match id {
-            ServiceId::Mysql if self.mysql.is_some() => (Engine::MySql, s.mysql_port),
-            ServiceId::Postgresql if self.pg.is_some() => (Engine::Postgres, s.postgres_port),
+            ServiceId::Mysql if active.mysql => (Engine::MySql, s.mysql_port),
+            ServiceId::Postgresql if active.pg => (Engine::Postgres, s.postgres_port),
             _ => return Err("Start the database to view its connection details.".into()),
         };
         Ok(vault::access(
@@ -562,14 +721,19 @@ impl Manager {
         .project)
     }
     pub fn url(&mut self) -> Result<String, String> {
+        self.project_url(&self.cfg.selected.clone())
+    }
+
+    pub fn project_url(&mut self, id: &str) -> Result<String, String> {
         self.reconcile();
-        if self.web.is_none() {
+        let p = self.cfg.project(id)?;
+        if !self.targets(id).web {
             return Err("Start the web server first.".into());
         }
-        if let Some(setup) = self.web_setup() {
+        if let Some(setup) = self.project_web_setup(p) {
             return Err(setup);
         }
-        Ok(self.cfg.current().address())
+        Ok(p.address())
     }
 
     pub fn control(
@@ -578,23 +742,31 @@ impl Manager {
         service: Option<ServiceId>,
         port: Option<u16>,
     ) -> Result<(), String> {
-        self.run_action(action, service, port)
-            .inspect_err(|error| self.record("LiteAMP", error.clone()))
+        self.control_project(&self.cfg.selected.clone(), action, service, port)
+    }
+
+    pub fn control_project(
+        &mut self,
+        id: &str,
+        action: Action,
+        service: Option<ServiceId>,
+        port: Option<u16>,
+    ) -> Result<(), String> {
+        self.cfg.project(id)?;
+        self.run_action(id, action, service, port)
+            .inspect_err(|error| self.record_for(id, "LiteAMP", error.clone()))
     }
 
     fn run_action(
         &mut self,
+        id: &str,
         action: Action,
         service: Option<ServiceId>,
         port: Option<u16>,
     ) -> Result<(), String> {
         self.reconcile();
-        let p = self.cfg.current();
-        let running = Targets {
-            web: self.web.is_some(),
-            mysql: self.mysql.is_some(),
-            pg: self.pg.is_some(),
-        };
+        let p = self.cfg.project(id)?;
+        let running = self.targets(id);
         let targets = match service {
             Some(ServiceId::Apache | ServiceId::Php) => Targets {
                 web: true,
@@ -619,39 +791,50 @@ impl Manager {
             return Err("Stop the web server before changing its port.".into());
         }
         if action != Action::Start {
-            self.stop_targets(targets)?
+            self.stop_targets(id, targets)?
         }
         if action != Action::Stop && (targets.web || targets.mysql || targets.pg) {
-            self.start_targets(targets, port)?;
-            self.launch_error = None;
+            self.start_targets(id, targets, port)?;
+            if id == self.cfg.selected {
+                self.launch_error = None;
+            }
         }
         Ok(())
     }
 
-    fn start_targets(&mut self, targets: Targets, port: Option<u16>) -> Result<(), String> {
+    fn start_targets(
+        &mut self,
+        id: &str,
+        targets: Targets,
+        port: Option<u16>,
+    ) -> Result<(), String> {
+        let active = self.targets(id);
         let need = Targets {
-            web: targets.web && self.web.is_none(),
-            mysql: targets.mysql && self.mysql.is_none(),
-            pg: targets.pg && self.pg.is_none(),
+            web: targets.web && !active.web,
+            mysql: targets.mysql && !active.mysql,
+            pg: targets.pg && !active.pg,
         };
         let mut cfg = self.cfg.clone();
         let p = cfg
             .projects
             .iter_mut()
-            .find(|p| p.id == cfg.selected)
-            .unwrap();
+            .find(|p| p.id == id)
+            .ok_or("Project not found.")?;
         if let Some(port) = port {
             p.port = port
         }
         p.mysql |= targets.mysql;
         p.postgresql |= targets.pg;
         cfg.validate()?;
-        let p = cfg.current();
-        let s = &cfg.settings;
-        let work = self.work();
+        let p = cfg.project(id)?;
+        let s = &p.settings(&cfg.settings);
+        let work = self.home.join("projects").join(id);
         if need.web {
             self.check_root(p)?;
-            if !free(p.port) {
+            if let Some(runtime) = &p.php_runtime {
+                runtime.validate()?;
+            }
+            if !self.router.available(p.port, &p.host) {
                 return Err(format!(
                     "HTTP port {} is busy or restricted. Free the port or choose another.",
                     p.port
@@ -660,7 +843,7 @@ impl Manager {
             if !Path::new(&s.httpd).is_file() || !Path::new(&s.php).is_file() {
                 return Err("Set up Apache and PHP in Settings.".into());
             }
-            if p.https && !free(p.https_port) {
+            if p.https && !self.router.available(p.https_port, &p.host) {
                 return Err(format!("HTTPS port {} is busy or restricted. Edit the project and choose another port.",p.https_port));
             }
             if p.mail && !free(p.mail_port) {
@@ -679,7 +862,7 @@ impl Manager {
             }
             if requested && !free(port) {
                 return Err(format!(
-                    "{} port {port} is busy. Change it in Settings.",
+                    "{} port {port} is busy. Choose another in Project settings.",
                     id.name()
                 ));
             }
@@ -695,7 +878,7 @@ impl Manager {
             None
         };
         let mail = if need.web && p.mail {
-            let inbox = self.inbox().cloned().unwrap_or_default();
+            let inbox = self.inbox_for(id).cloned().unwrap_or_default();
             let server = inbox.listen(p.mail_port)?;
             Some((inbox, server))
         } else {
@@ -720,6 +903,11 @@ impl Manager {
                 admin_password: &secrets.admin,
             })
         };
+        let plan = if need.web {
+            cfg.extension_plan(&self.home, s)?
+        } else {
+            None
+        };
         let (web, mysql, pg) = std::thread::scope(|scope| {
             let mysql = need
                 .mysql
@@ -732,24 +920,28 @@ impl Manager {
             let web = need
                 .web
                 .then(|| {
-                    WebServer::start(WebConfig {
-                        apache_options: s.apache_options,
-                        php_options: s.php_options,
-                        httpd: Path::new(&s.httpd),
-                        php: Path::new(&s.php),
-                        fpm: (!s.fpm.is_empty()).then(|| Path::new(&s.fpm)),
-                        root: Path::new(&p.root),
-                        work: &work.join("web"),
-                        port: p.port,
-                        project_id: &p.id,
-                        host: p.hostname(),
-                        tls: certificate.as_ref().map(|files| TlsConfig {
-                            port: p.https_port,
-                            cert: &files.cert,
-                            key: &files.key,
-                        }),
-                        smtp_port: p.mail.then_some(p.mail_port),
-                    })
+                    WebServer::start_managed(
+                        &mut self.router,
+                        plan.as_ref(),
+                        WebConfig {
+                            apache_options: s.apache_options,
+                            php_options: s.php_options,
+                            httpd: Path::new(&s.httpd),
+                            php: Path::new(&s.php),
+                            fpm: (!s.fpm.is_empty()).then(|| Path::new(&s.fpm)),
+                            root: Path::new(&p.root),
+                            work: &work.join("web"),
+                            port: p.port,
+                            project_id: &p.id,
+                            host: p.hostname(),
+                            tls: certificate.as_ref().map(|files| TlsConfig {
+                                port: p.https_port,
+                                cert: &files.cert,
+                                key: &files.key,
+                            }),
+                            smtp_port: p.mail.then_some(p.mail_port),
+                        },
+                    )
                 })
                 .transpose();
             let join = |handle: std::thread::ScopedJoinHandle<'_, Result<DbServer, String>>| {
@@ -760,65 +952,95 @@ impl Manager {
             (web, mysql.map(join).transpose(), pg.map(join).transpose())
         });
         let web = web?;
+        if let Some(server) = &web {
+            let mut parts = server
+                .php_version
+                .split('.')
+                .filter_map(|n| n.parse::<u32>().ok());
+            let version = (
+                parts.next().unwrap_or_default(),
+                parts.next().unwrap_or_default(),
+            );
+            match p.template {
+                Some(crate::TemplateId::Joomla) if version < (8, 3) => {
+                    return Err("The Joomla 6 template requires PHP 8.3 or later. Choose a compatible build in Project settings.".into());
+                }
+                Some(crate::TemplateId::Wordpress) if version < (7, 4) => {
+                    return Err("The WordPress template requires PHP 7.4 or later. Choose a compatible build in Project settings.".into());
+                }
+                _ => {}
+            }
+        }
         let mysql = mysql.map_err(|e| format!("MySQL failed to start. {e}"))?;
         let pg = pg.map_err(|e| format!("PostgreSQL failed to start. {e}"))?;
-        if self.cfg.current() != cfg.current() {
+        if self.cfg.project(id)? != cfg.project(id)? {
             self.commit(cfg)?
         }
         if let Some(v) = web {
-            self.web = Some(v);
+            self.stacks.entry(id.to_owned()).or_default().web = Some(v);
             if let Some((inbox, server)) = mail {
-                self.latest_mail = inbox.latest_id();
                 let port = server.port();
-                self.inboxes.retain(|(id, _)| id != &self.cfg.selected);
-                self.inboxes.push_front((self.cfg.selected.clone(), inbox));
-                self.inboxes.truncate(4);
-                self.smtp = Some(server);
-                self.record("Mail", format!("Capturing SMTP on 127.0.0.1:{port}."));
+                let stack = self.stacks.get_mut(id).unwrap();
+                stack.latest_mail = inbox.latest_id();
+                stack.smtp = Some(server);
+                self.inboxes.retain(|(key, _)| key != id);
+                self.inboxes.push_front((id.to_owned(), inbox));
+                self.prune_inboxes();
+                self.record_for(id, "Mail", format!("Capturing SMTP on 127.0.0.1:{port}."));
             }
-            self.record(
+            self.record_for(
+                id,
                 "Apache",
-                format!("PHP ready for {}.", self.cfg.current().address()),
+                format!("PHP ready for {}.", self.cfg.project(id)?.address()),
             );
         }
         if let Some(v) = mysql {
-            self.mysql = Some(v);
-            self.record("MySQL", "Authenticated database query passed.")
+            self.stacks.entry(id.to_owned()).or_default().mysql = Some(v);
+            self.record_for(id, "MySQL", "Authenticated database query passed.")
         }
         if let Some(v) = pg {
-            self.pg = Some(v);
-            self.record("PostgreSQL", "Authenticated database query passed.")
+            self.stacks.entry(id.to_owned()).or_default().pg = Some(v);
+            self.record_for(id, "PostgreSQL", "Authenticated database query passed.")
         }
         Ok(())
     }
 
-    fn stop_targets(&mut self, t: Targets) -> Result<(), String> {
+    fn stop_targets(&mut self, id: &str, t: Targets) -> Result<(), String> {
+        let Some(stack) = self.stacks.get_mut(id) else {
+            return Ok(());
+        };
+        let mut messages = Vec::new();
         if t.web {
-            if let Some(web) = self.web.as_mut() {
+            if let Some(web) = stack.web.as_mut() {
                 web.stop()?;
-                self.web = None;
-                if self.smtp.take().is_some() {
-                    self.record("Mail", "Mail capture stopped.")
+                stack.web = None;
+                if stack.smtp.take().is_some() {
+                    messages.push(("Mail", "Mail capture stopped."));
                 }
-                self.record("Apache", "Web server stopped.");
+                messages.push(("Apache", "Web server stopped."));
             }
         }
         let mut problems = Vec::new();
-        for (active, id) in [(t.mysql, ServiceId::Mysql), (t.pg, ServiceId::Postgresql)] {
-            let item = if id == ServiceId::Mysql {
-                &mut self.mysql
-            } else {
-                &mut self.pg
-            };
+        for (active, source, item) in [
+            (t.mysql, "MySQL", &mut stack.mysql),
+            (t.pg, "PostgreSQL", &mut stack.pg),
+        ] {
             if let (true, Some(server)) = (active, item.as_mut()) {
                 match server.stop() {
                     Ok(()) => {
                         *item = None;
-                        self.record(id.name(), "Database stopped.");
+                        messages.push((source, "Database stopped."));
                     }
-                    Err(e) => problems.push(format!("{} — {e}", id.name())),
+                    Err(e) => problems.push(format!("{source} — {e}")),
                 }
             }
+        }
+        if !stack.active() {
+            self.stacks.remove(id);
+        }
+        self.prune_inboxes();
+        for (source, message) in messages {
+            self.record_for(id, source, message);
         }
         if problems.is_empty() {
             Ok(())
@@ -827,48 +1049,51 @@ impl Manager {
         }
     }
 
-    pub fn terminal(&self) -> Result<(), String> {
-        let cfg = &self.cfg;
-        let root = Path::new(&cfg.current().root);
-        if !root.is_dir() {
-            return Err("The project folder has moved.".into());
-        }
-        let s = &cfg.settings;
-        let paths = [&s.php, &s.mysqld, &s.postgres]
-            .into_iter()
-            .filter(|f| Path::new(f).is_file())
-            .filter_map(|p| Path::new(p).parent().map(Path::to_path_buf));
-        let inherited = env::var_os("PATH").unwrap_or_default();
-        let path = env::join_paths(paths.chain(env::split_paths(&inherited)))
-            .map_err(|e| e.to_string())?;
-        #[cfg(windows)]
-        let mut cmd = {
-            use std::os::windows::process::CommandExt;
-            let system = env::var_os("SystemRoot").ok_or("Cannot find the system directory.")?;
-            let mut c = Command::new(PathBuf::from(system).join("System32/cmd.exe"));
-            c.arg("/d").creation_flags(0x10);
-            let web = self.work().join("web");
-            if web.join("php.ini").is_file() {
-                c.env("PHPRC", web);
+    pub fn stop_all(&mut self) -> Result<(), String> {
+        self.reconcile();
+        let mut errors = Vec::new();
+        for id in self.stacks.keys().cloned().collect::<Vec<_>>() {
+            if let Err(error) = self.stop_targets(&id, self.targets(&id)) {
+                self.record_for(&id, "LiteAMP", &error);
+                errors.push(format!("{}: {error}", self.cfg.project(&id)?.name));
             }
-            c
-        };
-        #[cfg(target_os = "macos")]
-        let mut cmd = {
-            let mut c = Command::new("/usr/bin/open");
-            c.args(["-a", "Terminal"]).arg(root);
-            c
-        };
-        #[cfg(target_os = "linux")]
-        let mut cmd = {
-            let mut c = Command::new("x-terminal-emulator");
-            c.arg("--working-directory").arg(root);
-            c
-        };
-        cmd.env("PATH", path)
-            .current_dir(root)
-            .spawn()
-            .map_err(|e| format!("Could not open the terminal. {e}"))?;
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join(" "))
+        }
+    }
+
+    /// Call only after verifying the update and acquiring the shutdown gate.
+    /// If the OS refuses installation, bring back only services that were up.
+    pub fn install_app_update(
+        &mut self,
+        install: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.reconcile();
+        let running: Vec<_> = self
+            .stacks
+            .iter()
+            .filter(|(_, s)| s.active())
+            .map(|(id, s)| (id.clone(), s.targets()))
+            .collect();
+        if let Err(mut e) = self.stop_all().and_then(|()| install()) {
+            for (id, targets) in running {
+                if let Err(reason) = self.start_targets(&id, targets, None) {
+                    e.push_str(&format!(" Could not restore a running project. {reason}"));
+                }
+            }
+            return Err(e);
+        }
         Ok(())
+    }
+
+    pub fn terminal(&self) -> Result<(), String> {
+        if let Some(runtime) = &self.cfg.current().php_runtime {
+            runtime.validate()?;
+        }
+        self.project_cli(&self.cfg.selected)?
+            .terminal(self.targets(&self.cfg.selected).web)
     }
 }

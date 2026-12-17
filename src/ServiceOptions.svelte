@@ -89,7 +89,7 @@
             key: 'debug',
             kind: 'switch',
             label: 'PHP debug mode',
-            hint: 'Display PHP errors and notices. Joomla projects log errors without displaying them.',
+            hint: 'Display PHP errors and notices. Joomla logs them instead. For breakpoints, open Xdebug.',
           },
           {
             key: 'opcache',
@@ -178,8 +178,8 @@
           {
             key: 'mysqlPort',
             kind: 'number',
-            label: 'MySQL port',
-            hint: 'Local TCP port on 127.0.0.1.',
+            label: 'Default MySQL port',
+            hint: 'Used on 127.0.0.1 unless the project has its own port.',
             min: 1024,
             max: 65535,
           },
@@ -253,8 +253,8 @@
           {
             key: 'postgresPort',
             kind: 'number',
-            label: 'PostgreSQL port',
-            hint: 'Local TCP port on 127.0.0.1.',
+            label: 'Default PostgreSQL port',
+            hint: 'Used on 127.0.0.1 unless the project has its own port.',
             min: 1024,
             max: 65535,
           },

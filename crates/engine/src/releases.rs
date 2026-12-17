@@ -12,12 +12,18 @@ const EDB: &str = "https://get.enterprisedb.com/postgresql/";
 const SCOOP: &str = "https://raw.githubusercontent.com/ScoopInstaller/Main/master/bucket";
 
 pub fn latest(id: ServiceId) -> Result<Release, String> {
-    let (version, url, sha256) = match id {
+    let metadata = match id {
         ServiceId::Apache => apache()?,
-        ServiceId::Php => php(&json(&format!("{PHP}/releases.json"))?)?,
+        ServiceId::Php => php_candidates(&json(&format!("{PHP}/releases.json"))?)?.remove(0),
         ServiceId::Mysql => mysql()?,
         ServiceId::Postgresql => postgres()?,
     };
+    sized_release(id, metadata)
+}
+
+type Metadata = (String, String, String);
+
+fn sized_release(id: ServiceId, (version, url, sha256): Metadata) -> Result<Release, String> {
     let size = download_size(&url)?;
     if size == 0 {
         return Err("The provider returned an empty runtime archive.".into());
@@ -57,18 +63,50 @@ fn version_parts(s: &str) -> Option<Vec<u32>> {
     s.split('.').take(5).map(number).collect()
 }
 
-fn php(releases: &Value) -> Result<(String, String, String), String> {
-    let (_, version, entry) = releases
+// Only active PHP 8 branches participate in automatic updates. Older Windows
+// builds come from immutable project-only pins in the package catalog.
+fn php_candidates(releases: &Value) -> Result<Vec<Metadata>, String> {
+    let mut entries: Vec<_> = releases
         .as_object()
         .ok_or("Missing PHP releases.")?
         .values()
         .filter_map(|entry| {
             let version = entry["version"].as_str()?;
             let parts = version_parts(version)?;
-            (parts.len() == 3).then_some((parts, version, entry))
+            (parts.len() == 3 && parts[0] == 8 && parts[1] >= 2).then_some((parts, version, entry))
         })
-        .max_by(|a, b| a.0.cmp(&b.0))
-        .ok_or("No stable PHP release listed.")?;
+        .collect();
+    entries.sort_by(|a, b| b.0.cmp(&a.0));
+    entries.dedup_by_key(|item| item.0[1]);
+    let builds: Vec<_> = entries
+        .into_iter()
+        .filter_map(|(_, version, entry)| php_archive(version, entry).ok())
+        .take(10)
+        .collect();
+    if builds.is_empty() {
+        return Err("No compatible thread-safe PHP 8 releases found.".into());
+    }
+    Ok(builds)
+}
+
+pub(crate) fn php_releases() -> Result<Vec<Result<Release, String>>, String> {
+    let candidates = php_candidates(&json(&format!("{PHP}/releases.json"))?)?;
+    Ok(std::thread::scope(|s| {
+        let workers: Vec<_> = candidates
+            .into_iter()
+            .map(|item| s.spawn(move || sized_release(ServiceId::Php, item)))
+            .collect();
+        workers
+            .into_iter()
+            .map(|w| {
+                w.join()
+                    .unwrap_or_else(|_| Err("Could not check the PHP archive size.".into()))
+            })
+            .collect()
+    }))
+}
+
+fn php_archive(version: &str, entry: &Value) -> Result<Metadata, String> {
     let (compiler, zip) = entry
         .as_object()
         .ok_or("Missing PHP build list.")?
@@ -198,12 +236,35 @@ mod tests {
             }}},
             "preview": {"version":"8.11.0RC1"}
         });
-        let (version, url, hash) = php(&data).unwrap();
+        let (version, url, hash) = php_candidates(&data).unwrap().remove(0);
         assert_eq!(version, "8.10.1");
         assert!(url.ends_with("/php-8.10.1-Win32-vs19-x64.zip"));
         assert_eq!(hash, "ab".repeat(32));
         data["stable"]["ts-vs19-x64"]["zip"]["path"] = "../php.zip".into();
-        assert!(php(&data).is_err());
+        assert!(php_candidates(&data).is_err());
+    }
+
+    #[test]
+    fn includes_one_compatible_php_build_per_branch() {
+        let build = |version: &str| {
+            serde_json::json!({
+                "version":version, "ts-vs17-x64":{"zip":{
+                    "path":format!("php-{version}-Win32-vs17-x64.zip"), "sha256":"ac".repeat(32)
+                }}
+            })
+        };
+        let list = serde_json::json!({
+            "a":build("8.4.3"), "b":build("8.4.11"), "c":build("8.5.2"),
+            "d":build("8.6.0beta1"), "e":build("8.1.34"), "f":build("9.0.0"),
+            "g":{"version":"8.3.10", "nts-vs17-x64": {}},
+            "h":build("7.4.34"), "i":build("5.6.41")
+        });
+        let versions: Vec<_> = php_candidates(&list)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.0)
+            .collect();
+        assert_eq!(versions, ["8.5.2", "8.4.11"]);
     }
 
     #[test]

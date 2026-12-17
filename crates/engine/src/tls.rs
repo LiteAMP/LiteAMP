@@ -133,7 +133,10 @@ pub(crate) fn issue(home: &Path, host: &str, work: &Path) -> Result<SiteCertific
 
 impl Manager {
     pub(crate) fn web_setup(&self) -> Option<String> {
-        let p = self.cfg.current();
+        self.project_web_setup(self.cfg.current())
+    }
+
+    pub(crate) fn project_web_setup(&self, p: &crate::Project) -> Option<String> {
         match domains::mapping(&p.host) {
             Ok(mapping) if !mapping.ready => {
                 return Some(format!(

@@ -26,7 +26,7 @@
     disabled: boolean
     changed: boolean
     installing?: ServiceId
-    install: (id: ServiceId) => Promise<void>
+    install: (id: ServiceId, version?: string) => Promise<void>
     paths: (id?: ServiceId) => void
     stop: () => void
     platform: string
@@ -42,6 +42,9 @@
   let cancelling = $state(false)
   let cancelError = $state('')
   let listenerError = $state('')
+  let addingVersion = $state<string>()
+  type PhpBuild = NonNullable<RuntimePackage['phpReleases']>[number]
+  const legacy = (build: PhpBuild) => /^[57]\./.test(build.version)
   const transfer = $derived(progress?.id === installing ? progress : undefined)
   const phaseLabels = { download: 'Downloading', verify: 'Verifying', extract: 'Extracting' }
   const stage = $derived(cancelling ? 'Cancelling' : transfer ? phaseLabels[transfer.phase] : 'Preparing')
@@ -72,7 +75,7 @@
           )
         const updates = packages.filter((pkg) => pkg.status === 'update').length
         feedback = current
-          ? 'All four runtimes are up to date.'
+          ? 'All default runtimes are up to date.'
           : updates
             ? updates === 1
               ? '1 update available.'
@@ -114,15 +117,48 @@
     }
   }
 
-  async function download(id: ServiceId) {
+  async function download(id: ServiceId, version?: string) {
     feedback = error = cancelError = ''
     cancelling = false
     progress = undefined
-    await install(id)
-    // A package update can reuse an existing executable path.
-    if (mounted) await load()
+    addingVersion = version
+    try {
+      await install(id, version)
+      // Refresh the inventory even when a side-by-side install leaves the default unchanged.
+      if (mounted) await load()
+    } finally {
+      addingVersion = undefined
+    }
   }
 </script>
+
+{#snippet versionChoice(build: PhpBuild, defaultVersion: string | null)}
+  {@const adding = installing === 'php' && addingVersion === build.version}
+  <div class="between version-choice">
+    <div>
+      <div class="row wrap">
+        <strong>PHP {build.version}</strong>
+        {#if !build.installed}<span class="meta">{size(build.size)}</span>{/if}
+      </div>
+      {#if build.version.startsWith('5.6.')}
+        <small>Requires the Microsoft Visual C++ 2012 Update 4 Redistributable (x64).</small>
+      {/if}
+    </div>
+    {#if build.installed}
+      <Badge tone="on" label={build.version === defaultVersion ? 'Default' : 'Installed'} />
+    {:else}
+      <button
+        class="btn"
+        disabled={disabled || changed || loading || !!addingVersion}
+        aria-label="Install PHP {build.version} for projects"
+        onclick={() => download('php', build.version)}
+      >
+        <Icon name={adding ? 'clock' : 'download'} size="sm" />
+        {adding ? 'Installing…' : 'Install'}
+      </button>
+    {/if}
+  </div>
+{/snippet}
 
 <div class="section-title">
   <h2>Runtime updates</h2>
@@ -156,7 +192,10 @@
   </div>
   {#if running}
     <div class="item warning">
-      <p class="grow">Stop all services before installing or updating runtimes.</p>
+      <p class="grow">
+        Stop all services to change default runtimes.
+        {#if !manual}You can still add a version under PHP versions.{/if}
+      </p>
       <button class="btn" onclick={stop} {disabled}><Icon name="square" size="sm" />Stop all</button>
     </div>
   {:else if changed && !manual}
@@ -182,7 +221,7 @@
     </div>
   {/if}
   {#if installing}
-    {@const label = stage + ' ' + serviceNames[installing]}
+    {@const label = [stage, serviceNames[installing], addingVersion].filter(Boolean).join(' ')}
     <div class="progress row">
       <div class="grow">
         <div class="between">
@@ -230,13 +269,15 @@
   {/if}
   {#each packages as pkg (pkg.id)}
     {@const name = serviceNames[pkg.id]}
-    {@const active = installing === pkg.id}
+    {@const active = installing === pkg.id && !addingVersion}
     {@const update = pkg.status === 'update'}
+    {@const ready = pkg.phpReleases?.some((build) => build.version === pkg.version && build.installed)}
+    {@const action = ready ? 'Set default' : update ? 'Update' : 'Install'}
     <div class="item runtime-item">
       <span class="service-logo {pkg.id}"><img src="/assets/{pkg.id}.svg" alt="" /></span>
       <div class="grow">
         <div class="row wrap">
-          <h3>{name}</h3>
+          <h3>{pkg.id === 'php' && !manual ? 'Default PHP' : name}</h3>
           {#if active}
             <Badge tone="busy" label="Installing" />
           {:else if pkg.status === 'installed'}
@@ -257,11 +298,17 @@
             {#if pkg.version && (!pkg.installed || (pkg.version !== pkg.installed && pkg.status !== 'installed'))}
               {pkg.installed ? ' → ' : ''}{pkg.version}
             {/if}
-            {#if !manual && pkg.size && (update || pkg.status === 'available')}
+            {#if !manual && !ready && pkg.size && (update || pkg.status === 'available')}
               · {size(pkg.size)}{/if}
           </p>
         {/if}
         {#if pkg.note}<p class="meta break">{pkg.note}</p>{/if}
+        {#if pkg.id === 'php' && manual}
+          <p class="meta break">
+            Install additional PHP versions locally{platform === 'windows' ? '' : ' with matching PHP-FPM builds'}.
+            Select a version in Project settings.
+          </p>
+        {/if}
         {#if pkg.checkError}
           <details class="meta break">
             <summary>Update check details</summary>
@@ -273,12 +320,12 @@
         <button
           class="btn"
           class:primary={update || pkg.id === 'apache' || pkg.id === 'php'}
-          aria-label="{update ? 'Update' : 'Install'} {name}"
+          aria-label="{action} {name}"
           disabled={disabled || running || changed || loading}
           onclick={() => download(pkg.id)}
         >
-          <Icon name={active ? 'clock' : 'download'} size="sm" />
-          {active ? 'Installing…' : update ? 'Update' : 'Install'}
+          <Icon name={active ? 'clock' : ready ? 'circle-check' : 'download'} size="sm" />
+          {active ? 'Installing…' : action}
         </button>
       {:else if pkg.status === 'manual' || manual}
         <button class="btn" onclick={() => paths(pkg.id)} aria-label="Set {name} path">Set path</button>
@@ -286,6 +333,30 @@
         <span class="installed"><Icon name="circle-check" size="lg" /></span>
       {/if}
     </div>
+    {#if !manual && pkg.phpReleases?.length}
+      <details class="php-versions">
+        <summary>PHP versions</summary>
+        <p class="meta">
+          Install another version and choose it in Project settings. Your workspace default stays the same.
+        </p>
+        {#each pkg.phpReleases.filter((item) => !legacy(item)) as build (build.version)}
+          {@render versionChoice(build, pkg.installed)}
+        {/each}
+        {#if pkg.phpReleases.some(legacy)}
+          <details class="legacy">
+            <summary>Legacy PHP <span class="meta">7.x · 5.6</span></summary>
+            <p class="warning row">
+              <Icon name="triangle-alert" size="sm" />
+              These versions no longer receive security fixes. Use only with trusted local sites.
+            </p>
+            <p class="meta">For an existing Joomla 3.10 site, try PHP 7.4 first.</p>
+            {#each pkg.phpReleases.filter(legacy) as build (build.version)}
+              {@render versionChoice(build, pkg.installed)}
+            {/each}
+          </details>
+        {/if}
+      </details>
+    {/if}
   {/each}
 </section>
 
@@ -339,6 +410,52 @@
     cursor: pointer;
     font-weight: 530;
     color: var(--orange);
+  }
+  .php-versions {
+    padding: 0 22px 15px 70px;
+  }
+  .php-versions summary {
+    color: var(--accent-ink);
+    font-size: 0.87rem;
+    width: fit-content;
+  }
+  .php-versions p {
+    margin: 8px 0 10px;
+  }
+  .version-choice {
+    border-top: 1px solid var(--line);
+    min-height: 46px;
+    gap: 12px;
+    font-size: 0.87rem;
+    font-variant-numeric: tabular-nums;
+  }
+  .legacy {
+    padding-top: 12px;
+    border-top: 1px solid var(--line);
+  }
+  .legacy summary .meta {
+    margin-left: 6px;
+    font-weight: 450;
+  }
+  .legacy .warning {
+    padding: 10px 12px;
+    border-radius: 9px;
+  }
+  .legacy .version-choice:last-child {
+    padding-top: 9px;
+  }
+  .version-choice strong {
+    font-weight: 570;
+  }
+  .version-choice .btn {
+    min-height: 31px;
+    padding: 0 10px;
+    font-size: 0.82rem;
+  }
+  @media (max-width: 760px) {
+    .php-versions {
+      padding-left: 22px;
+    }
   }
   .feedback {
     font-size: 0.86rem;

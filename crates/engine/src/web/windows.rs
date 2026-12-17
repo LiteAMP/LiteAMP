@@ -80,22 +80,81 @@ pub(super) fn configure(
     session_name: &str,
     config: &WebConfig<'_>,
     php_settings: &str,
+    plan: Option<&Plan>,
 ) -> Result<String, String> {
-    if !php.join("php8apache2_4.dll").is_file() || !php.join("php8ts.dll").is_file() {
-        return Err(
-            "Select a thread-safe PHP 8 build with php8apache2_4.dll beside php.exe.".into(),
-        );
-    }
+    let major = crate::php_versions::windows_php_major(php).ok_or(
+        "Choose a folder with one thread-safe PHP build and its matching Apache 2.4 module.",
+    )?;
+    let module = match major {
+        5 => "php5_module",
+        7 => "php7_module",
+        _ => "php_module",
+    };
+    write_ini(
+        php,
+        work,
+        session_name,
+        config.smtp_port,
+        php_settings,
+        config.php_options.opcache,
+        plan,
+    )?;
+    let php = path(php)?;
+    let dir = path(work)?;
+    Ok(format!(
+        r#"{conf}
+ThreadsPerChild 16
+LoadFile "{php}/php{major}ts.dll"
+LoadModule {module} "{php}/php{major}apache2_4.dll"
+PHPIniDir "{dir}"
+<FilesMatch "(?i)\.php$">
+  SetHandler application/x-httpd-php
+</FilesMatch>
+"#
+    ))
+}
+
+pub(crate) fn terminal_ini(
+    php: &Path,
+    work: &Path,
+    id: &str,
+    options: PhpOptions,
+    plan: Option<&Plan>,
+) -> Result<(), String> {
+    let dir = existing(php, "PHP executable")?;
+    let php = dir.parent().ok_or("Invalid PHP path.")?;
+    fs::create_dir_all(work.join("sessions")).map_err(io_error)?;
+    write_ini(
+        php,
+        work,
+        &session_cookie(id),
+        None,
+        &options.directives(false),
+        options.opcache,
+        plan,
+    )
+}
+
+fn write_ini(
+    php: &Path,
+    work: &Path,
+    session_name: &str,
+    smtp_port: Option<u16>,
+    php_settings: &str,
+    opcache: bool,
+    plan: Option<&Plan>,
+) -> Result<(), String> {
+    crate::php_versions::check_legacy_runtime(php)?;
     let extension_dir = php.join("ext");
-    let mut extensions = extension_ini(&extension_dir);
+    let mut extensions = plan.map_or_else(|| extension_ini(&extension_dir), |p| p.ini.clone());
     // PHP 8.5+ includes OPcache in the runtime. Earlier Windows packages
     // supply a separate Zend extension beside the regular PHP extensions.
-    if config.php_options.opcache && extension_dir.join("php_opcache.dll").is_file() {
+    if plan.is_none() && opcache && extension_dir.join("php_opcache.dll").is_file() {
         extensions.push_str("zend_extension=php_opcache.dll\n");
     }
     let php = path(php)?;
     let dir = path(work)?;
-    let mail = match config.smtp_port {
+    let mail = match smtp_port {
         Some(port) => format!("SMTP=127.0.0.1\nsmtp_port={port}\nsendmail_from=liteamp@localhost"),
         None => "disable_functions=mail".into(),
     };
@@ -103,6 +162,7 @@ pub(super) fn configure(
         r#"[PHP]
 extension_dir="{php}/ext"
 {extensions}
+date.timezone=UTC
 expose_php=Off
 log_errors=On
 error_log="{dir}/error.log"
@@ -113,41 +173,25 @@ session.save_path="{dir}/sessions"
 {mail}
 "#
     );
-    fs::write(work.join("php.ini"), ini).map_err(io_error)?;
-    Ok(format!(
-        r#"{conf}
-ThreadsPerChild 16
-LoadFile "{php}/php8ts.dll"
-LoadModule php_module "{php}/php8apache2_4.dll"
-PHPIniDir "{dir}"
-<FilesMatch "(?i)\.php$">
-  SetHandler application/x-httpd-php
-</FilesMatch>
-"#
-    ))
+    crate::write_atomic(&work.join("php.ini"), ini.as_bytes())
 }
 
 pub(crate) fn extension_ini(extension_dir: &Path) -> String {
-    [
-        "curl",
-        "fileinfo",
-        "gd",
-        "intl",
-        "mbstring",
-        "mysqli",
-        "openssl",
-        "pdo_mysql",
-        "pdo_pgsql",
-        "pdo_sqlite",
-        "pgsql",
-        "sodium",
-        "sqlite3",
-        "zip",
-    ]
-    .iter()
-    .filter(|name| extension_dir.join(format!("php_{name}.dll")).is_file())
-    .map(|name| format!("extension={name}\n"))
-    .collect()
+    crate::extensions::DEFAULTS
+        .iter()
+        // PHP 5.6–7.1 require the full DLL filename. The GD extension
+        // shipped as php_gd2.dll until the switch to PHP 8.
+        .filter_map(|name| {
+            let dll = format!("php_{name}.dll");
+            if extension_dir.join(&dll).is_file() {
+                Some(format!("extension={dll}\n"))
+            } else if *name == "gd" && extension_dir.join("php_gd2.dll").is_file() {
+                Some("extension=php_gd2.dll\n".to_owned())
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 pub(super) fn prepare_command(cmd: &mut Command, php: &Path, work: &Path) -> Result<(), String> {
@@ -158,11 +202,12 @@ pub(super) fn prepare_command(cmd: &mut Command, php: &Path, work: &Path) -> Res
         std::env::join_paths(paths).map_err(|e| e.to_string())?,
     )
     .env("PHPRC", path(work)?)
+    .env("PHP_INI_SCAN_DIR", "")
     .creation_flags(CREATE_NO_WINDOW);
     Ok(())
 }
 
-fn job() -> Result<OwnedHandle, String> {
+pub(crate) fn job() -> Result<OwnedHandle, String> {
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     // SAFETY: No name or security descriptor, this creates a private non-inheritable job.

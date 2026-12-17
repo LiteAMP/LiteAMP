@@ -93,6 +93,345 @@ fn require_runtimes(extra: &[&str]) {
     }
 }
 
+#[cfg(unix)]
+#[test]
+#[ignore = "requires Apache, matching PHP CLI and FPM, dynamic calendar.so and xdebug.so"]
+fn real_fpm_extension_profile() {
+    use crate::{PhpRuntime, XdebugOptions};
+
+    require_runtimes(&[]);
+    let root = tempfile::tempdir().unwrap();
+    let mut w = Manager::open(root.path().join("private")).unwrap();
+    let runtime = PhpRuntime {
+        php: w.cfg.settings.php.clone(),
+        fpm: w.cfg.settings.fpm.clone(),
+    };
+    let info = w.php_extensions(&runtime).unwrap();
+    assert!(info
+        .extensions
+        .iter()
+        .any(|e| e.name == "calendar" && !e.built_in));
+    assert!(info.xdebug_path.is_some(), "Install Xdebug for this CLI");
+    let mut project = w.cfg.current().clone();
+    project.host.clear();
+    let port = project.port;
+    std::fs::write(
+        Path::new(&project.root).join("index.php"),
+        "<?php echo (int)extension_loaded('calendar'), (int)extension_loaded('xdebug');",
+    )
+    .unwrap();
+    w.save_project(project).unwrap();
+    w.save_php_extensions(
+        &runtime,
+        vec!["calendar".into()],
+        XdebugOptions {
+            enabled: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    w.control(Action::Start, Some(ServiceId::Apache), None)
+        .unwrap();
+    assert_eq!(request(port, "", &[]), "11");
+    w.save_php_extensions(&runtime, vec![], XdebugOptions::default())
+        .unwrap();
+    assert_eq!(request(port, "", &[]), "00");
+    w.stop_all().unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires Windows Apache and a legacy thread-safe LITEAMP_PHP (5.6 or 7.x)"]
+fn legacy_php_serves_default_and_custom_extensions() {
+    use crate::{PhpRuntime, XdebugOptions};
+    use std::fs;
+
+    require_runtimes(&[]);
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("legacy test");
+    let mut w = Manager::open(home.clone()).unwrap();
+    let runtime = PhpRuntime {
+        php: w.cfg.settings.php.clone(),
+        fpm: String::new(),
+    };
+    let info = w.php_extensions(&runtime).unwrap();
+    assert!(info.version.starts_with("5.6.") || info.version.starts_with("7."));
+    assert!(info.extensions.iter().any(|e| e.name == "gd" && e.enabled));
+    assert!(!info.extensions.iter().any(|e| e.name == "gd2"));
+    let mut settings = w.cfg.settings.clone();
+    settings.php_options.opcache = true;
+    w.save_settings(settings).unwrap();
+    let mut project = w.cfg.current().clone();
+    project.host.clear();
+    let port = project.port;
+    fs::write(
+        Path::new(&project.root).join("index.php"),
+        r#"<?php
+echo PHP_VERSION, '/';
+foreach (['gd','mysqli','pdo_mysql','mbstring','zip','curl','openssl','intl','soap'] as $ext)
+    echo (int)extension_loaded($ext);
+"#,
+    )
+    .unwrap();
+    w.save_project(project).unwrap();
+    let log = home
+        .join("projects")
+        .join(&w.cfg.selected)
+        .join("web/error.log");
+    w.control(Action::Start, Some(ServiceId::Apache), None)
+        .unwrap_or_else(|e| panic!("{}\n{}", e, fs::read_to_string(&log).unwrap_or_default()));
+    assert_eq!(
+        request(port, "", &[]),
+        format!("{}/111111110", info.version)
+    );
+    let mut selected: Vec<_> = info
+        .extensions
+        .iter()
+        .filter(|e| !e.built_in && e.enabled && e.name != "gd")
+        .map(|e| e.name.clone())
+        .collect();
+    selected.push("soap".to_string());
+    w.save_php_extensions(&runtime, selected, XdebugOptions::default())
+        .unwrap();
+    assert_eq!(
+        request(port, "", &[]),
+        format!("{}/011111111", info.version)
+    );
+    w.stop_all().unwrap();
+    let plan = w.cfg.extension_plan(&home, &w.cfg.settings).unwrap();
+    let cli = home.join("terminal");
+    crate::web::terminal_ini(
+        Path::new(&runtime.php),
+        &cli,
+        "test",
+        w.cfg.settings.php_options,
+        plan.as_ref(),
+    )
+    .unwrap();
+    let (version, modules) =
+        crate::extensions::cli_info(Path::new(&runtime.php), Some(&cli.join("php.ini"))).unwrap();
+    assert_eq!(version, info.version);
+    assert!(!modules.contains("gd") && modules.contains("soap") && modules.contains("mysqli"));
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires Windows Apache, MySQL, PHP, PHP_ALT (8.2-8.5 TS), Xdebug download and credential store"]
+fn real_extension_profiles_and_xdebug_session() {
+    use crate::{extensions::DebugStart, PhpRuntime, XdebugOptions};
+    use std::{fs, thread, time::Instant};
+    require_runtimes(&["LITEAMP_PHP_ALT", "LITEAMP_MYSQLD"]);
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("private");
+    let mut w = Manager::open(home.clone()).unwrap();
+    let runtime = PhpRuntime {
+        php: std::env::var("LITEAMP_PHP_ALT").unwrap(),
+        fpm: String::new(),
+    };
+    let other = PhpRuntime {
+        php: w.cfg.settings.php.clone(),
+        fpm: String::new(),
+    };
+    let listeners = [(); 4].map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
+    let [first, second, third, mysql] =
+        listeners.each_ref().map(|s| s.local_addr().unwrap().port());
+    let ide = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    ide.set_nonblocking(true).unwrap();
+    let port = ide.local_addr().unwrap().port();
+    let mut settings = w.cfg.settings.clone();
+    settings.mysql_port = mysql;
+    settings.php_options.opcache = true;
+    w.save_settings(settings).unwrap();
+    let cleanup = TestEntries(w.cfg.selected.clone());
+    check_empty(&cleanup.0);
+    drop(listeners);
+    let mut ids = Vec::new();
+    for (i, port) in [first, second, third].into_iter().enumerate() {
+        let mut p = w.cfg.current().clone();
+        if i != 0 {
+            let folder = root.path().join(format!("site{i}"));
+            fs::create_dir(&folder).unwrap();
+            p.id.clear();
+            p.root = folder.to_string_lossy().into_owned();
+        }
+        p.port = port;
+        p.mysql = i == 0;
+        p.host.clear();
+        p.name = format!("Site {i}");
+        p.php_runtime = (i < 2).then(|| runtime.clone());
+        fs::write(Path::new(&p.root).join("index.php"),r#"<?php
+$step = 42;
+echo (int)extension_loaded('soap'), (int)extension_loaded('gd'), (int)extension_loaded('xdebug'), '/', getmypid();
+"#).unwrap();
+        w.save_project(p).unwrap();
+        w.control(Action::Start, None, None).unwrap();
+        ids.push(w.cfg.selected.clone());
+    }
+    let untouched = request(third, "", &[]);
+    assert!(untouched.starts_with("010/"));
+    let mut info = w.php_extensions(&runtime).unwrap();
+    assert_eq!(info.running_sites, ["Site 0", "Site 1"]);
+    assert!(info.xdebug_available.is_some());
+    assert!(info
+        .extensions
+        .iter()
+        .any(|m| m.name == "json" && m.built_in));
+    let defaults: Vec<_> = info
+        .extensions
+        .iter()
+        .filter(|m| m.enabled)
+        .map(|m| m.name.clone())
+        .collect();
+    let mut enabled = defaults.clone();
+    enabled.retain(|name| name != "gd");
+    enabled.push("soap".into());
+    info = w.install_xdebug(&runtime).unwrap();
+    assert!(info.xdebug_path.is_some());
+    let mut options = XdebugOptions {
+        enabled: true,
+        port,
+        ..Default::default()
+    };
+    w.save_php_extensions(&runtime, enabled.clone(), options.clone())
+        .unwrap();
+    assert_eq!(w.cfg.selected, ids[2]);
+    assert!(w
+        .snapshot()
+        .running_projects
+        .iter()
+        .any(|p| p.mysql && p.id == ids[0]));
+    let live = request(first, "", &[]);
+    assert!(live.starts_with("101/"), "{live}");
+    assert!(request(second, "", &[]).starts_with("101/"));
+    assert_eq!(request(third, "", &[]), untouched);
+    assert!(!w.php_extensions(&other).unwrap().xdebug.enabled);
+    assert!(
+        ide.accept().is_err(),
+        "an ordinary page unexpectedly requested a debug session"
+    );
+    // Act as a local IDE and check the real DBGp handshake and first step.
+    let debug = |url: &'static str| {
+        let web = thread::spawn(move || request(first, url, &[]));
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut client = loop {
+            if let Ok((client, _)) = ide.accept() {
+                break client;
+            }
+            assert!(Instant::now() < deadline, "Xdebug did not connect");
+            thread::sleep(Duration::from_millis(15));
+        };
+        client.set_nonblocking(false).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        let packet = |stream: &mut TcpStream| {
+            use std::io::BufRead;
+            let mut reader = std::io::BufReader::new(stream);
+            let mut bytes = Vec::new();
+            reader.read_until(0, &mut bytes).unwrap();
+            bytes.clear();
+            reader.read_until(0, &mut bytes).unwrap();
+            String::from_utf8(bytes).unwrap()
+        };
+        let init = packet(&mut client);
+        assert!(
+            init.contains("<init ") && init.contains("index.php"),
+            "{init}"
+        );
+        client.write_all(b"step_into -i 1\0").unwrap();
+        assert!(packet(&mut client).contains("status=\"break\""));
+        client.write_all(b"detach -i 2\0").unwrap();
+        assert!(web.join().unwrap().starts_with("101/"));
+    };
+    debug("?XDEBUG_TRIGGER=1");
+    let bad = root.path().join("invalid.dll");
+    fs::write(&bad, b"invalid module").unwrap();
+    let invalid = XdebugOptions {
+        path: Some(bad.to_string_lossy().into_owned()),
+        ..options.clone()
+    };
+    assert!(w
+        .save_php_extensions(&runtime, enabled.clone(), invalid)
+        .is_err());
+    assert_eq!(
+        request(first, "", &[]),
+        live,
+        "preflight must not restart active sites"
+    );
+    // Block the final atomic write in this disposable workspace. Both sites
+    // must return to their previous extension set after a failed commit.
+    let config = home.join("projects.json");
+    let backup = home.join("saved.json");
+    fs::rename(&config, &backup).unwrap();
+    fs::create_dir(&config).unwrap();
+    let failure = w
+        .save_php_extensions(&runtime, defaults.clone(), XdebugOptions::default())
+        .err()
+        .expect("a directory cannot be replaced with a settings file");
+    fs::remove_dir(&config).unwrap();
+    fs::rename(&backup, &config).unwrap();
+    assert!(
+        failure.contains("Previous PHP settings restored"),
+        "{failure}"
+    );
+    assert!(request(first, "", &[]).starts_with("101/"));
+    assert!(request(second, "", &[]).starts_with("101/"));
+    assert_eq!(request(third, "", &[]), untouched);
+    assert_eq!(w.php_extensions(&runtime).unwrap().xdebug, options);
+    options.start = DebugStart::Yes;
+    w.save_php_extensions(&runtime, enabled.clone(), options.clone())
+        .unwrap();
+    debug("");
+    w.stop_all().unwrap();
+    drop(w);
+    let mut reopened = Manager::open(home).unwrap();
+    assert_eq!(reopened.php_extensions(&runtime).unwrap().xdebug, options);
+    reopened
+        .control_project(&ids[0], Action::Start, Some(ServiceId::Apache), None)
+        .unwrap();
+    debug("");
+    reopened
+        .save_php_extensions(&runtime, defaults, XdebugOptions::default())
+        .unwrap();
+    assert!(request(first, "", &[]).starts_with("010/"));
+    reopened.stop_all().unwrap();
+}
+
+#[test]
+#[ignore = "requires Apache, PHP and on Unix PHP-FPM, no installer is executed"]
+fn failed_app_update_restores_only_active_services() {
+    require_runtimes(&[]);
+    let scratch = tempfile::tempdir().unwrap();
+    let mut manager = Manager::open(scratch.path().join("workspace")).unwrap();
+    let mut project = manager.cfg.current().clone();
+    project.host.clear();
+    let port = project.port;
+    std::fs::write(
+        Path::new(&project.root).join("index.php"),
+        "<?php echo 'ready';",
+    )
+    .unwrap();
+    manager.save_project(project).unwrap();
+    manager
+        .control(Action::Start, Some(ServiceId::Apache), None)
+        .unwrap();
+    assert_eq!(request(port, "", &[]), "ready");
+    let error = manager
+        .install_app_update(|| {
+            assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok());
+            Err("OS declined installation".into())
+        })
+        .unwrap_err();
+    assert_eq!(error, "OS declined installation");
+    let state = manager.snapshot();
+    assert_eq!(state.running_projects.len(), 1);
+    let restored = &state.running_projects[0];
+    assert!(restored.web && !restored.mysql && !restored.postgresql);
+    assert_eq!(request(port, "", &[]), "ready");
+    manager.install_app_update(|| Ok(())).unwrap();
+    assert!(!manager.running());
+}
+
 #[test]
 #[ignore = "requires explicit Apache, PHP and on Unix PHP-FPM paths"]
 fn launch_runs_only_the_selected_site_and_accepts_live_preference_changes() {

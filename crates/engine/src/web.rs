@@ -1,5 +1,7 @@
 //! The managed web stack. No system configuration or service registration is used.
 
+use crate::extensions::Plan;
+use crate::router::{Route, Router};
 use crate::web_options::{ApacheOptions, PhpOptions};
 use std::{
     fs::{self, File},
@@ -21,9 +23,11 @@ use unix as platform;
 #[cfg(windows)]
 use windows as platform;
 #[cfg(windows)]
-pub(crate) use windows::extension_ini;
-#[cfg(windows)]
 pub(crate) use windows::loopback_occupied;
+#[cfg(windows)]
+pub(crate) use windows::terminal_ini;
+#[cfg(windows)]
+pub(crate) use windows::{extension_ini, job};
 #[cfg(unix)]
 pub(crate) fn loopback_occupied(_port: u16) -> bool {
     // A bind to loopback already detects wildcard TCP listeners on Unix.
@@ -91,6 +95,8 @@ fn check_host(host: &str) -> Result<(), String> {
 }
 
 pub struct WebServer {
+    pub(crate) php_version: String,
+    routes: Vec<Route>,
     httpd: platform::Process,
     #[cfg(unix)]
     php: unix::Pool,
@@ -98,6 +104,22 @@ pub struct WebServer {
 
 impl WebServer {
     pub fn start(config: WebConfig<'_>) -> Result<Self, String> {
+        Self::start_inner(config, None, None)
+    }
+
+    pub(crate) fn start_managed(
+        router: &mut Router,
+        plan: Option<&Plan>,
+        config: WebConfig<'_>,
+    ) -> Result<Self, String> {
+        Self::start_inner(config, Some(router), plan)
+    }
+
+    fn start_inner(
+        config: WebConfig<'_>,
+        router: Option<&mut Router>,
+        plan: Option<&Plan>,
+    ) -> Result<Self, String> {
         config.apache_options.validate()?;
         config.php_options.validate()?;
         let port = config.port;
@@ -110,12 +132,26 @@ impl WebServer {
         }) {
             return Err("Choose a separate SMTP port between 1024 and 65535.".into());
         }
-        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        let check = reserve(port, "HTTP", 80)?;
+        // Standard ports use the shared Host/SNI listener. Other ports
+        // remain direct, with no extra thread or forwarding overhead.
+        let reserve_site = |public, protocol, standard| {
+            if router.is_some() && public == standard && Router::shared(public, config.host) {
+                TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(io_error)
+            } else {
+                reserve(public, protocol, standard)
+            }
+        };
+        let check = reserve_site(port, "HTTP", 80)?;
+        let addr = check.local_addr().map_err(io_error)?;
         let https_check = config
             .tls
-            .map(|tls| reserve(tls.port, "HTTPS", 443))
+            .map(|tls| reserve_site(tls.port, "HTTPS", 443))
             .transpose()?;
+        let https_port = https_check
+            .as_ref()
+            .map(|s| s.local_addr().map(|a| a.port()))
+            .transpose()
+            .map_err(io_error)?;
         let root = existing(config.root, "Document root")?;
         if !root.is_dir() || root.parent().is_none() {
             return Err("Choose a project folder as the document root.".into());
@@ -141,30 +177,37 @@ impl WebServer {
         let session_name = session_cookie(config.project_id);
         fs::create_dir_all(work.join("sessions")).map_err(io_error)?;
         let nonce = Uuid::new_v4().simple().to_string();
-        let conf = apache_config(base, &root, &work, &nonce, &config)?;
+        let conf = apache_config(base, &root, &work, &nonce, &config, addr.port(), https_port)?;
         // On PHP 8.6, Joomla's session handler can emit warnings before
         // setting cookies. Keep diagnostics in the log so headers still work.
         let log_only = root.join("configuration.php").is_file()
             && root.join("administrator/includes/framework.php").is_file();
         let php_settings = config.php_options.directives(log_only);
         #[cfg(windows)]
-        let config_text =
-            windows::configure(conf, php_dir, &work, &session_name, &config, &php_settings)?;
+        let config_text = windows::configure(
+            conf,
+            php_dir,
+            &work,
+            &session_name,
+            &config,
+            &php_settings,
+            plan,
+        )?;
         #[cfg(unix)]
         let (config_text, pool) = unix::configure(
             conf,
-            config.fpm,
+            &config,
             &work,
             &session_name,
             base,
-            config.smtp_port,
+            plan,
             &php_settings,
         )?;
         let conf_path = work.join("httpd.conf");
         fs::write(&conf_path, config_text).map_err(io_error)?;
         // An unprocessed PHP source file must never satisfy readiness.
         let probe = format!(
-            "<?php echo strrev('{}');",
+            "<?php echo strrev('{}'), '/', PHP_MAJOR_VERSION, '.', PHP_MINOR_VERSION, '.', PHP_RELEASE_VERSION, '/', implode(',',get_loaded_extensions());",
             nonce.chars().rev().collect::<String>()
         );
         fs::write(work.join("health.php"), probe).map_err(io_error)?;
@@ -176,21 +219,82 @@ impl WebServer {
         httpd.arg("-DFOREGROUND");
         drop((check, https_check));
         let server = Self {
+            php_version: String::new(),
+            routes: Vec::new(),
             httpd: platform::Process::spawn(&mut httpd)?,
             #[cfg(unix)]
             php: pool,
         };
-        server.await_ready(addr, &nonce, &error_log)
+        let mut server = server.await_ready(addr, &nonce, &error_log, plan)?;
+        #[cfg(unix)]
+        {
+            // The CLI and FPM can be separate installations (or changing
+            // symlinks). Check the running pool, not just the filenames.
+            let cli = command(&php_cli, &work, &error_log)?
+                .stdout(Stdio::piped())
+                .args([
+                    "-n",
+                    "-r",
+                    "echo PHP_MAJOR_VERSION, '.', PHP_MINOR_VERSION;",
+                ])
+                .output()
+                .map_err(io_error)?;
+            let version = String::from_utf8_lossy(&cli.stdout);
+            if !cli.status.success()
+                || server.php_version.rsplit_once('.').map(|(v, _)| v) != Some(version.trim())
+            {
+                return Err(format!(
+                    "The web server is using PHP {}. Select a matching PHP CLI and PHP-FPM pair.",
+                    server.php_version
+                ));
+            }
+        }
+        if let Some(router) = router {
+            if addr.port() != port {
+                server
+                    .routes
+                    .push(router.attach(port, config.host, addr.port())?);
+            }
+            if let (Some(tls), Some(internal)) = (config.tls, https_port) {
+                if internal != tls.port {
+                    server
+                        .routes
+                        .push(router.attach(tls.port, config.host, internal)?);
+                }
+            }
+        }
+        Ok(server)
     }
 
-    fn await_ready(mut self, addr: SocketAddr, nonce: &str, log: &Path) -> Result<Self, String> {
+    fn await_ready(
+        mut self,
+        addr: SocketAddr,
+        nonce: &str,
+        log: &Path,
+        plan: Option<&Plan>,
+    ) -> Result<Self, String> {
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(12) {
             if !self.is_running() {
                 break;
             }
-            if probe(addr, nonce).unwrap_or(false) && self.is_running() {
-                return Ok(self);
+            if let Ok(Some((version, modules))) = probe(addr, nonce) {
+                if self.is_running() {
+                    if let Some(plan) = plan {
+                        let loaded = modules
+                            .split(',')
+                            .map(crate::extensions::normalized)
+                            .collect();
+                        if let Some(name) = plan.required.difference(&loaded).next() {
+                            return Err(format!(
+                                "The PHP web server could not load {name}. Check {}.",
+                                log.display()
+                            ));
+                        }
+                    }
+                    self.php_version = version;
+                    return Ok(self);
+                }
             }
             thread::sleep(Duration::from_millis(50));
         }
@@ -210,6 +314,7 @@ impl WebServer {
     }
 
     pub fn stop(&mut self) -> Result<(), String> {
+        self.routes.clear();
         self.httpd.stop()?;
         #[cfg(unix)]
         self.php.stop()?;
@@ -223,22 +328,27 @@ impl Drop for WebServer {
     }
 }
 
-fn probe(addr: SocketAddr, nonce: &str) -> std::io::Result<bool> {
+fn probe(addr: SocketAddr, nonce: &str) -> std::io::Result<Option<(String, String)>> {
     let timeout = Duration::from_millis(350);
     let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     write!(
         stream,
-        "GET /_liteamp-{nonce}.php HTTP/1.0\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        "GET /_liteamp-{nonce}.php HTTP/1.0\r\nHost: {addr}\r\nCookie: XDEBUG_IGNORE=1\r\nConnection: close\r\n\r\n"
     )?;
     let mut response = String::new();
     stream.take(8192).read_to_string(&mut response)?;
     Ok(response
         .split_once("\r\n\r\n")
-        .is_some_and(|(headers, body)| {
-            headers.split_whitespace().nth(1) == Some("200") && body == nonce
-        }))
+        .filter(|(headers, _)| headers.split_whitespace().nth(1) == Some("200"))
+        .and_then(|(_, body)| body.split_once('/'))
+        .filter(|(token, _)| *token == nonce)
+        .and_then(|(_, data)| data.split_once('/'))
+        .filter(|(version, _)| {
+            version.split('.').count() == 3 && version.split('.').all(|v| v.parse::<u32>().is_ok())
+        })
+        .map(|(version, modules)| (version.to_owned(), modules.to_owned())))
 }
 
 fn existing(input: &Path, name: &str) -> Result<PathBuf, String> {
@@ -251,7 +361,7 @@ fn io_error(e: std::io::Error) -> String {
 
 // Use plain absolute paths for Apache and PHP. Do not allow configuration
 // interpolation, control characters or Apache Directory glob patterns.
-fn path(input: &Path) -> Result<String, String> {
+pub(crate) fn path(input: &Path) -> Result<String, String> {
     let value = input.to_str().ok_or("Use a UTF-8 compatible path.")?;
     #[cfg(windows)]
     let value = value
@@ -284,9 +394,8 @@ fn command(program: &Path, work: &Path, log: &Path) -> Result<Command, String> {
         .open(log)
         .map_err(io_error)?;
     let mut cmd = Command::new(program);
-    cmd.current_dir(work)
-        .env_remove("PHPRC")
-        .env_remove("PHP_INI_SCAN_DIR")
+    crate::extensions::isolated(&mut cmd)
+        .current_dir(work)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr);
@@ -299,6 +408,8 @@ fn apache_config(
     work: &Path,
     nonce: &str,
     config: &WebConfig<'_>,
+    http_bind: u16,
+    https_bind: Option<u16>,
 ) -> Result<String, String> {
     let (port, host, tls) = (config.port, config.host, config.tls);
     let modules = platform::module_dir(base);
@@ -333,10 +444,11 @@ fn apache_config(
             let cert = path(&cert)?;
             let key = path(&key)?;
             let port = tls.port;
+            let bind = https_bind.unwrap_or(port);
             format!(
                 r#"
-Listen 127.0.0.1:{port} https
-<VirtualHost 127.0.0.1:{port}>
+Listen 127.0.0.1:{bind} https
+<VirtualHost 127.0.0.1:{bind}>
   ServerName https://{host}:{port}
   SSLEngine on
   SSLProtocol -all +TLSv1.2 +TLSv1.3
@@ -383,10 +495,10 @@ ServerTokens Prod
 ServerSignature Off
 TraceEnable Off
 ServerName {host}:{port}
-Listen 127.0.0.1:{port} http
+Listen 127.0.0.1:{http_bind} http
 StrictHostCheck On
 UseCanonicalName On
-<VirtualHost 127.0.0.1:{port}>
+<VirtualHost 127.0.0.1:{http_bind}>
   ServerName {host}:{port}
   ServerAlias 127.0.0.1
 </VirtualHost>
@@ -517,6 +629,8 @@ mod tests {
                     php_options: PhpOptions::default(),
                     project_id: "test",
                 },
+                80,
+                Some(443),
             )
         };
         assert!(config(&key).is_err());

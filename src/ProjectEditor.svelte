@@ -10,15 +10,20 @@
     type CreateTemplate,
   } from './api'
   import {
+    activeServices,
     databases,
     errorText,
     invalidAddress,
     localDomain,
+    portConflict,
     serviceNames,
+    suggestedDatabasePorts,
     templateNames,
   } from './workspace'
   import Icon from './Icon.svelte'
   import Modal from './Modal.svelte'
+  import PhpPicker from './PhpPicker.svelte'
+  import DatabasePorts from './DatabasePorts.svelte'
   import ProjectAddress from './ProjectAddress.svelte'
   import TemplateWizard from './TemplateWizard.svelte'
 
@@ -26,6 +31,8 @@
     project,
     snapshot,
     enableMail = false,
+    enableDatabase,
+    focusPhp = false,
     disabled,
     dismiss,
     save,
@@ -39,10 +46,12 @@
     project: Project
     snapshot: Snapshot
     enableMail?: boolean
+    enableDatabase?: 'mysql' | 'postgresql'
+    focusPhp?: boolean
     disabled: boolean
     dismiss: () => void
     save: (project: Project, stopFirst: boolean) => void
-    create: (request: CreateTemplate, stopFirst: boolean) => Promise<void>
+    create: (request: CreateTemplate) => Promise<void>
     creating: boolean
     settings: () => void
     clearError: () => void
@@ -50,24 +59,46 @@
     error: string
   } = $props()
 
-  let draft = $state(untrack(() => ({ ...project, mail: enableMail || project.mail })))
+  let draft = $state<Project>(
+    untrack(() => ({
+      ...project,
+      mail: enableMail || project.mail,
+      phpRuntime: project.phpRuntime ? { ...project.phpRuntime } : null,
+    })),
+  )
+  untrack(() => {
+    if (enableDatabase) toggleDatabase(enableDatabase, true)
+  })
   const fresh = $derived(!project.id)
   let automatic = $state(untrack(() => !project.id))
   const domain = $derived(automatic ? localDomain(draft.name) : draft.host)
   const host = $derived(domain.toLowerCase().trim())
+  const conflict = $derived(portConflict({ ...draft, host }, snapshot, undefined, project))
+  const launchConflict = $derived(portConflict({ ...draft, host }, snapshot))
+  let addressOpen = $state(
+    untrack(() => {
+      const busy = project.id === snapshot.selected && (snapshot.alternative || snapshot.httpsIssue)
+      const web = { ...project, mail: false, mysql: false, postgresql: false }
+      return !!busy || !!portConflict(web, snapshot)
+    }),
+  )
   const mustStop = $derived(
-    snapshot.services.some((s) => s.running) &&
-      (fresh ||
-        (snapshot.selected === project.id &&
-          (draft.root !== project.root ||
-            host !== project.host ||
-            draft.port !== project.port ||
-            draft.https !== project.https ||
-            (draft.https && draft.httpsPort !== project.httpsPort) ||
-            draft.mail !== project.mail ||
-            (draft.mail && draft.mailPort !== project.mailPort) ||
-            draft.mysql !== project.mysql ||
-            draft.postgresql !== project.postgresql))),
+    !!activeServices(project, snapshot) &&
+      (draft.root.trim() !== project.root ||
+        host !== project.host ||
+        draft.port !== project.port ||
+        draft.https !== project.https ||
+        (draft.https && draft.httpsPort !== project.httpsPort) ||
+        draft.mail !== project.mail ||
+        (draft.mail && draft.mailPort !== project.mailPort) ||
+        draft.mysql !== project.mysql ||
+        draft.postgresql !== project.postgresql ||
+        (draft.mysqlPort ?? null) !== (project.mysqlPort ?? null) ||
+        (draft.postgresPort ?? null) !== (project.postgresPort ?? null)),
+  )
+  const reloadPhp = $derived(
+    !mustStop && activeServices(project, snapshot)?.web &&
+      (draft.phpRuntime?.php !== project.phpRuntime?.php || draft.phpRuntime?.fpm !== project.phpRuntime?.fpm),
   )
   let choosing = $state(false)
   let failure = $state('')
@@ -96,6 +127,15 @@
     if (fresh) void loadCatalog()
   })
 
+  function toggleDatabase(id: (typeof databases)[number], enabled: boolean) {
+    draft[id] = enabled
+    const key = id === 'mysql' ? 'mysqlPort' : 'postgresPort'
+    if (enabled && !project[id] && (draft[key] == null || (!project.id && draft[key] === project[key]))) {
+      const port = suggestedDatabasePorts(draft, snapshot, id)[key]
+      draft[key] = port === snapshot.settings[key] ? null : port
+    }
+  }
+
   async function browse() {
     choosing = true
     failure = ''
@@ -116,7 +156,7 @@
 
   function submit(event: SubmitEvent) {
     event.preventDefault()
-    if (disabled || choosing) return
+    if (disabled || choosing || conflict) return
     const name = draft.name.trim()
     const root = draft.root.trim()
     const next = {
@@ -133,8 +173,9 @@
     } else if (others.some((p) => p.name.toLowerCase() === name.toLowerCase())) {
       failure = 'Another project already uses this name.'
     } else {
-      failure = invalidAddress(next, snapshot)
+      failure = invalidAddress(next, snapshot, project)
       if (!failure) save(next, mustStop)
+      else addressOpen = true
     }
   }
 </script>
@@ -203,7 +244,7 @@
               type="button"
               onclick={browse}
               disabled={disabled || choosing}
-              data-focus={!enableMail ? '' : undefined}
+              data-focus={!enableMail && !enableDatabase && !focusPhp ? '' : undefined}
             >
               <Icon name="folder-open" size="sm" /> Browse
             </button>
@@ -219,13 +260,19 @@
             <input type="checkbox" bind:checked={draft.pinned} {disabled} />Pin to sidebar
           </label>
         </div>
-        <ProjectAddress bind:draft bind:automatic {project} {snapshot} {disabled} />
+        <PhpPicker bind:draft bind:choosing {snapshot} {disabled} {focusPhp} />
+        <ProjectAddress bind:draft bind:automatic {project} {snapshot} {disabled} bind:open={addressOpen} />
         <div class="field">
           Start with Apache and PHP
           <div class="row wrap">
             {#each databases as id}
               <label class="choice">
-                <input type="checkbox" bind:checked={draft[id]} {disabled} />
+                <input
+                  type="checkbox"
+                  checked={draft[id]}
+                  onchange={(event) => toggleDatabase(id, event.currentTarget.checked)}
+                  {disabled}
+                />
                 <img src="/assets/{id}.svg" alt="" />
                 {serviceNames[id]}
               </label>
@@ -236,6 +283,9 @@
             </label>
           </div>
         </div>
+        {#if draft.mysql || draft.postgresql}
+          <DatabasePorts bind:draft {project} {snapshot} {disabled} focus={enableDatabase} />
+        {/if}
         {#if draft.mail}
           <div class="fields smtp">
             <small
@@ -259,18 +309,24 @@
       </div>
       <div class="editor-footer">
         {#if mustStop}
-          <small class="note"
-            >This change will stop the running services. Your files and databases will stay in place.</small
-          >
+          <small class="note">Saving stops only this project. Other sites stay online.</small>
+        {:else if reloadPhp}
+          <small class="note">Only this site’s web server will restart. Databases stay online.</small>
         {/if}
-        {#if message}<div role="alert" class="field-error break">{message}</div>{/if}
+        {#if message}
+          <div role="alert" class="field-error break">{message}</div>
+        {:else if conflict}
+          <small role="status" class="note break">{conflict}</small>
+        {:else if launchConflict}
+          <small role="status" class="note break">{launchConflict} You can still save these changes.</small>
+        {/if}
         <div class="dialog-bottom">
           {#if !fresh && snapshot.projects.length > 1}
             <button type="button" class="btn danger" onclick={remove} {disabled}>Remove</button>
           {/if}
           <button type="button" class="btn" onclick={dismiss} {disabled}>Cancel</button>
-          <button class="btn primary" type="submit" disabled={choosing || disabled}>
-            {disabled ? 'Saving…' : mustStop ? 'Stop & save' : fresh ? 'Add project' : 'Save changes'}
+          <button class="btn primary" type="submit" disabled={choosing || disabled || !!conflict}>
+            {disabled ? 'Saving…' : mustStop ? 'Stop & save' : reloadPhp ? 'Switch PHP' : fresh ? 'Add project' : 'Save changes'}
           </button>
         </div>
       </div>

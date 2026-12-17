@@ -1,18 +1,21 @@
 import { appendFileSync } from 'node:fs'
 import { releaseInfo, verify } from './packages.mjs'
 import { currentPlan, gh, releaseExists } from './release-event.mjs'
+import { writeUpdaterManifest } from './updater.mjs'
 
 // All uploads are drafts. Only a human publishes them after inspecting the
 // generated notes, testing the downloads and confirming the release channel.
-export function createDraft(info, output = 'release-output', run = gh) {
+export function createDraft(info, output = 'release-output', run = gh, signing) {
   const files = verify(info, output)
   if (releaseExists(info.tag, run)) {
     throw new Error('A release or draft already exists for ' + info.tag + '. Review it before retrying.')
   }
+  files.push(writeUpdaterManifest(info, output, signing))
   const notes = [
     info.prerelease ? 'Beta for testing. Back up existing projects and databases before upgrading.' : '',
     'Choose Windows x64, macOS on Apple silicon, or Ubuntu 24.04 x64. Check the download against SHA256SUMS.',
-    'These installers do not have publisher signatures. The macOS app is not notarized.',
+    'For manual installation, choose the .exe, .dmg or .deb file. The .app.tar.gz and latest.json files are for signed in-app updates.',
+    'The installers do not have OS publisher signatures. The macOS app is not notarized.',
     'LiteAMP installs separately from Apache, PHP and the databases. See the [setup guide](https://github.com/LiteAMP/LiteAMP/blob/' + info.tag + '/README.md#run-a-site).',
   ].filter(Boolean).join('\n\n')
   return run([
@@ -24,12 +27,15 @@ export function createDraft(info, output = 'release-output', run = gh) {
 
 if (import.meta.main) {
   const env = process.env
+  // Neither git nor gh should inherit the signing key.
+  const privateKey = env.LITEAMP_UPDATER_PRIVATE_KEY
+  delete env.LITEAMP_UPDATER_PRIVATE_KEY
   // Check the fresh checkout again in case the tag changed during packaging.
   const plan = currentPlan(env)
   if (!plan.tag || plan.tag !== env.LITEAMP_RELEASE_TAG || !env.GH_TOKEN) {
     throw new Error('Draft unavailable. ' + plan.reason)
   }
-  const url = createDraft(releaseInfo(plan.tag))
+  const url = createDraft(releaseInfo(plan.tag), 'release-output', gh, { privateKey })
   console.log(url)
   appendFileSync(env.GITHUB_STEP_SUMMARY, '[Review the draft release](' + url + ')\n')
 }

@@ -1,0 +1,265 @@
+<script lang="ts">
+  import type { Project, Snapshot } from './api'
+  import {
+    activeServices,
+    phpLabel,
+    portConflict,
+    projectStatus,
+    runningPorts,
+    siteUrl,
+    type Progress,
+  } from './workspace'
+  import Avatar from './Avatar.svelte'
+  import Badge from './Badge.svelte'
+  import Icon from './Icon.svelte'
+
+  let {
+    snapshot,
+    pending,
+    openSite,
+    select,
+    pin,
+    edit,
+    editPhp,
+    runProject,
+    stopAll,
+  }: {
+    snapshot: Snapshot
+    pending: Progress | null
+    openSite: (project: Project) => void
+    select: (project: Project) => void
+    pin: (project: Project) => void
+    edit: (project: Project) => void
+    editPhp: (project: Project) => void
+    runProject: (project: Project, action: 'start' | 'stop') => void
+    stopAll: () => void
+  } = $props()
+
+  const disabled = $derived(!!pending)
+  const owners = $derived(runningPorts(snapshot))
+  const count = $derived(snapshot.runningProjects.length)
+  let onlyRunning = $state(false)
+  const projects = $derived(
+    onlyRunning ? snapshot.projects.filter((p) => activeServices(p, snapshot)) : snapshot.projects,
+  )
+</script>
+
+<div class="toolbar between">
+  <div class="tabs" role="group" aria-label="Show projects">
+    <button aria-pressed={!onlyRunning} onclick={() => (onlyRunning = false)}>
+      All <span>{snapshot.projects.length}</span>
+    </button>
+    <button aria-pressed={onlyRunning} onclick={() => (onlyRunning = true)}>
+      Running <span>{count}</span>
+    </button>
+  </div>
+  {#if count > 0}
+    <button class="btn" onclick={stopAll} {disabled} aria-label="Stop all projects">
+      <Icon name="square" size="sm" />Stop all
+    </button>
+  {/if}
+</div>
+<section class="panel projects" aria-label="Local projects">
+  {#each projects as p (p.id)}
+    {@const active = activeServices(p, snapshot)}
+    {@const url = siteUrl(p)}
+    {@const conflict = portConflict(p, snapshot, owners)}
+    {@const status = projectStatus(p, snapshot, pending)}
+    <div class="project">
+      <Avatar project={p} />
+      <div class="grow">
+        <h3>
+          <button class="ell" title={p.root} aria-label="Manage {p.name}" onclick={() => select(p)} {disabled}>
+            <span class="ell">{p.name}</span><Icon name="chevron-right" size="sm" />
+          </button>
+        </h3>
+        {#if active?.web}
+          <button class="meta link" aria-label="Open {p.name} in browser" title={url}
+            onclick={() => openSite(p)} {disabled}>
+            <span class="ell">{url}</span><Icon name="app-window" size="sm" />
+          </button>
+        {:else}
+          <div class="meta ell" title={url}>{url}</div>
+        {/if}
+        <div class="meta stack-info">
+          <button
+            class="php"
+            onclick={() => editPhp(p)}
+            title={p.phpRuntime?.php || 'Workspace default'}
+            aria-label="Change {phpLabel(p, snapshot)} for {p.name}"
+            {disabled}
+          >
+            {phpLabel(p, snapshot)}
+            <Icon name="pencil" size="sm" />
+          </button>
+          {#if p.mysql}<span>MySQL</span>{/if}
+          {#if p.postgresql}<span>PostgreSQL</span>{/if}
+          {#if p.mail}<span>Mail</span>{/if}
+        </div>
+      </div>
+      <div class="state" aria-live="polite">
+        {#if conflict && !active && status.tone !== 'busy'}
+          <Badge label="Check ports" tone="warn" />
+        {:else}
+          <Badge {...status} />
+        {/if}
+      </div>
+      <div class="row actions">
+        <button
+          class="icon-btn"
+          aria-label={p.pinned ? 'Unpin ' + p.name : 'Pin ' + p.name}
+          title={p.pinned ? 'Unpin from sidebar' : 'Pin to sidebar'}
+          onclick={() => pin(p)}
+          {disabled}
+        >
+          <Icon name={p.pinned ? 'pin-off' : 'pin'} size="sm" />
+        </button>
+        <button class="icon-btn" aria-label="Edit {p.name}" title="Project settings"
+          onclick={() => edit(p)} {disabled}>
+          <Icon name="settings-2" size="sm" />
+        </button>
+        {#if conflict && !active}
+          <button class="btn" title={conflict} aria-label="Edit ports for {p.name}"
+            onclick={() => edit(p)} {disabled}>Edit ports</button>
+        {:else}
+          <button
+            class="btn"
+            aria-label="{active ? 'Stop' : 'Start'} {p.name}"
+            onclick={() => runProject(p, active ? 'stop' : 'start')}
+            {disabled}
+          >
+            <Icon name={active ? 'square' : 'play'} size="sm" />{active ? 'Stop' : 'Start'}
+          </button>
+        {/if}
+      </div>
+    </div>
+  {:else}
+    <div class="blank">
+      No projects are running.
+      <button class="text-btn" onclick={() => (onlyRunning = false)}>Show all projects</button>
+    </div>
+  {/each}
+</section>
+
+<style>
+  .toolbar {
+    margin-bottom: 14px;
+    flex-wrap: wrap;
+  }
+  .tabs span {
+    font-size: 0.81rem;
+    font-variant-numeric: tabular-nums;
+  }
+  .projects {
+    container-type: inline-size;
+  }
+  .project {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto auto;
+    gap: 16px;
+    align-items: center;
+    padding: 18px 22px;
+  }
+  .project + .project {
+    border-top: 1px solid var(--line);
+  }
+  .project :global(.avatar) {
+    width: 39px;
+    height: 39px;
+    border-radius: 11px;
+  }
+  h3 button {
+    font: inherit;
+    line-height: 1.5;
+    gap: 4px;
+  }
+  h3 :global(.icon) {
+    color: var(--light);
+  }
+  h3 button:hover {
+    color: var(--accent-ink);
+  }
+  .meta {
+    margin-top: 2px;
+    user-select: text;
+  }
+  .link {
+    gap: 5px;
+    max-width: 100%;
+    color: var(--accent-ink);
+    line-height: 1.5;
+    font-weight: 485;
+  }
+  .link:hover .ell {
+    text-decoration: underline;
+  }
+  .link :global(.icon),
+  .php :global(.icon) {
+    width: 13px;
+    height: 13px;
+  }
+  .stack-info {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    column-gap: 9px;
+    row-gap: 4px;
+    margin-top: 6px;
+    font-size: 0.79rem;
+  }
+  .stack-info span + span::before {
+    content: '·';
+    margin-right: 9px;
+  }
+  .php {
+    font-size: inherit;
+    color: var(--ink);
+    background: var(--subtle);
+    font-weight: 575;
+    padding: 4px 7px;
+    border-radius: 6px;
+    gap: 4px;
+  }
+  .php:hover {
+    background: var(--tint);
+    color: var(--accent-ink);
+  }
+  .actions {
+    gap: 4px;
+  }
+  .actions .btn {
+    margin-left: 5px;
+    min-width: 88px;
+    min-height: 36px;
+    padding-inline: 10px;
+  }
+  @container (max-width: 595px) {
+    .project {
+      grid-template-columns: auto minmax(0, 1fr);
+      padding: 15px;
+      gap: 12px;
+    }
+    .state {
+      grid-column: 1 / -1;
+      grid-row: 2;
+      justify-self: start;
+    }
+    .actions {
+      grid-column: 2;
+      grid-row: 2;
+      justify-self: end;
+    }
+  }
+  @container (max-width: 340px) {
+    .project {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .project :global(.avatar) {
+      display: none;
+    }
+    .actions {
+      grid-column: 1;
+      grid-row: auto;
+    }
+  }
+</style>
