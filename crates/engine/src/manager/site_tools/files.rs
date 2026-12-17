@@ -2,10 +2,11 @@ use super::{err, Report, SiteProgress};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs,
-    io::{Read, Write},
-    path::Path,
-    time::{Duration, Instant},
+    io::{ErrorKind, Read, Write},
+    path::{Path, PathBuf},
+    time::{Duration, Instant, SystemTime},
 };
 
 const INTERVAL: Duration = Duration::from_millis(300);
@@ -80,8 +81,8 @@ pub(super) fn checked_sql(path: &Path, notify: &dyn Fn(u64, u64)) -> Result<Fing
     })
 }
 
-// Inventory uses directory-entry metadata and holds no list of all files.
-// The actual copy independently validates each path before opening it.
+// This quick inventory is only an estimate for progress. Directory entries can
+// be stale and editors may save files before we reach them during a long copy.
 fn scan(
     root: &Path,
     depth: usize,
@@ -95,7 +96,11 @@ fn scan(
     for item in fs::read_dir(root).map_err(err)? {
         let entry = item.map_err(err)?;
         let path = entry.path();
-        let meta = validate(&path, entry.metadata().map_err(err)?)?;
+        let meta = match entry.metadata() {
+            Ok(meta) => validate(&path, meta)?,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(err(e)),
+        };
         if meta.is_dir() {
             scan(&path, depth + 1, stats, last, notify)?;
         } else {
@@ -110,6 +115,28 @@ fn scan(
     Ok(())
 }
 
+// Keep only metadata and a content hash for each staged file. Unchanged files
+// need no further reads or writes during the final consistency check.
+#[derive(PartialEq)]
+struct Stamp {
+    len: u64,
+    modified: SystemTime,
+}
+
+impl Stamp {
+    fn read(meta: &fs::Metadata) -> Result<Self, String> {
+        Ok(Self {
+            len: meta.len(),
+            modified: meta.modified().map_err(err)?,
+        })
+    }
+}
+
+enum Staged {
+    Directory,
+    File(Option<Stamp>, [u8; 32]),
+}
+
 struct CopyTree<'a> {
     root: &'a Path,
     notify: Report<'a>,
@@ -118,6 +145,11 @@ struct CopyTree<'a> {
     hash: Sha256,
     report: Fingerprint,
     buffer: Vec<u8>,
+    live: bool,
+    legacy: bool,
+    staged: BTreeMap<PathBuf, Staged>,
+    previous: BTreeMap<PathBuf, Staged>,
+    changed: Option<PathBuf>,
 }
 
 impl CopyTree<'_> {
@@ -140,11 +172,33 @@ impl CopyTree<'_> {
         if depth > 128 {
             return Err("The project has more than 128 nested folders.".into());
         }
-        let meta = plain(from)?;
+        let relative = from.strip_prefix(self.root).map_err(err)?;
+        let meta = match from.symlink_metadata() {
+            Ok(meta) => validate(from, meta)?,
+            Err(e) if self.live && depth > 0 && e.kind() == ErrorKind::NotFound => {
+                self.changed.get_or_insert_with(|| relative.to_owned());
+                return Ok(());
+            }
+            Err(e) => return Err(format!("Cannot read {}. {e}", from.display())),
+        };
+        let prior = self.previous.remove(relative);
+        if depth == 0 && (!meta.is_dir() || !plain(to)?.is_dir()) {
+            return Err("The website folder changed during the copy.".into());
+        }
         if meta.is_dir() {
             self.hash.update(b"D");
             if depth != 0 {
-                fs::create_dir(to).map_err(err)?;
+                match prior {
+                    None => {
+                        fs::create_dir(to).map_err(err)?;
+                        self.changed.get_or_insert_with(|| relative.to_owned());
+                    }
+                    Some(Staged::Directory) if plain(to)?.is_dir() => {}
+                    _ => return Err(changing(relative)),
+                }
+                if self.live {
+                    self.staged.insert(relative.to_owned(), Staged::Directory);
+                }
             }
             let mut entries = fs::read_dir(from)
                 .map_err(err)?
@@ -162,53 +216,149 @@ impl CopyTree<'_> {
         } else {
             self.hash.update(b"F");
             self.hash.update(meta.len().to_le_bytes());
-            let mut source = fs::File::open(from).map_err(err)?;
-            let mut output = fs::File::create_new(to).map_err(err)?;
-            let mut written = 0;
-            loop {
-                let count = source.read(&mut self.buffer).map_err(err)?;
-                if count == 0 {
-                    break;
+            let stamp = Stamp::read(&meta)?;
+            let cached = match prior {
+                Some(Staged::File(Some(old), digest)) if old == stamp => Some(digest),
+                Some(Staged::File(..)) => {
+                    // Replace only a file we created in this private staging tree.
+                    remove_staged(to, false)?;
+                    None
                 }
-                let part = &self.buffer[..count];
-                output.write_all(part).map_err(err)?;
-                self.hash.update(part);
-                written += count as u64;
-                if written < meta.len() && self.last.elapsed() >= INTERVAL {
-                    self.publish(written, from.parent());
-                }
+                Some(Staged::Directory) => return Err(changing(relative)),
+                None => None,
+            };
+            let (stable, digest) = if let Some(digest) = cached {
+                (true, digest)
+            } else {
+                self.changed.get_or_insert_with(|| relative.to_owned());
+                self.write_file(from, to, &meta, &stamp)?
+            };
+            if !self.legacy {
+                self.hash.update(digest);
             }
-            if written != meta.len()
-                || meta.modified().ok() != source.metadata().map_err(err)?.modified().ok()
-            {
-                return Err(format!(
-                    "{} changed during the copy. Pause external writes and try again.",
-                    from.display()
-                ));
+            if self.live {
+                self.staged.insert(
+                    relative.to_owned(),
+                    Staged::File(stable.then_some(stamp), digest),
+                );
             }
-            self.report.size += written;
+            self.report.size += meta.len();
             self.report.files += 1;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                // Preserve executable bits without copying setuid/setgid.
-                output
-                    .set_permissions(fs::Permissions::from_mode(
-                        meta.permissions().mode() & 0o777,
-                    ))
-                    .map_err(err)?;
-            }
-            #[cfg(windows)]
-            if meta.permissions().readonly() {
-                output.set_permissions(meta.permissions()).map_err(err)?;
-            }
-            drop(output);
             if self.last.elapsed() >= INTERVAL {
                 self.publish(0, from.parent());
             }
         }
         Ok(())
     }
+
+    fn write_file(
+        &mut self,
+        from: &Path,
+        to: &Path,
+        meta: &fs::Metadata,
+        stamp: &Stamp,
+    ) -> Result<(bool, [u8; 32]), String> {
+        let mut source = fs::File::open(from).map_err(err)?;
+        let mut output = fs::File::create_new(to).map_err(err)?;
+        let mut content = Sha256::new();
+        let mut written = 0;
+        // A continuously growing log must not keep the operation open forever.
+        while written < stamp.len {
+            let limit = (stamp.len - written).min(self.buffer.len() as u64) as usize;
+            let count = source.read(&mut self.buffer[..limit]).map_err(err)?;
+            if count == 0 {
+                break;
+            }
+            let part = &self.buffer[..count];
+            output.write_all(part).map_err(err)?;
+            if self.legacy {
+                // Version 1 hashed raw contents inline, before incremental copies.
+                self.hash.update(part);
+            } else {
+                content.update(part);
+            }
+            written += count as u64;
+            if written < stamp.len && self.last.elapsed() >= INTERVAL {
+                self.publish(written, from.parent());
+            }
+        }
+        let stable =
+            written == stamp.len && Stamp::read(&source.metadata().map_err(err)?)? == *stamp;
+        if !stable && !self.live {
+            return Err(super::MISMATCH.into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Preserve executable bits without copying setuid/setgid.
+            output
+                .set_permissions(fs::Permissions::from_mode(
+                    meta.permissions().mode() & 0o777,
+                ))
+                .map_err(err)?;
+        }
+        #[cfg(windows)]
+        if meta.permissions().readonly() {
+            output.set_permissions(meta.permissions()).map_err(err)?;
+        }
+        Ok((stable, content.finalize().into()))
+    }
+
+    fn recheck(&mut self, to: &Path) -> Result<(), String> {
+        // Limit retries when a build, editor or log writer never settles.
+        for _ in 0..3 {
+            self.activity.phase = "recheck";
+            self.activity.total_files = self.report.files;
+            self.activity.total_bytes = self.report.size;
+            self.previous = std::mem::take(&mut self.staged);
+            self.changed = None;
+            self.report = Fingerprint::default();
+            self.hash = Sha256::new();
+            self.publish(0, None);
+            self.copy(self.root, to, 0)?;
+            // Validate missing subtrees from the top down before removing
+            // their staged contents. The normal walk did not visit them.
+            for (relative, entry) in &self.previous {
+                if matches!(entry, Staged::Directory) && !plain(&to.join(relative))?.is_dir() {
+                    return Err(changing(relative));
+                }
+            }
+            // Children sort after parents. Only remove entries we staged.
+            for (relative, entry) in self.previous.iter().rev() {
+                remove_staged(&to.join(relative), matches!(entry, Staged::Directory))?;
+                self.changed.get_or_insert_with(|| relative.clone());
+            }
+            if self.changed.is_none() {
+                return Ok(());
+            }
+        }
+        Err(changing(self.changed.as_deref().unwrap_or(self.root)))
+    }
+}
+
+fn changing(path: &Path) -> String {
+    format!(
+        "The site keeps changing near {}. Pause editors, builds or other writes and try again.",
+        path.display()
+    )
+}
+
+fn remove_staged(path: &Path, directory: bool) -> Result<(), String> {
+    let meta = plain(path)?;
+    if directory != meta.is_dir() {
+        return Err("A staged file was replaced during the copy.".into());
+    }
+    if directory {
+        return fs::remove_dir(path).map_err(err);
+    }
+    #[cfg(windows)]
+    if meta.permissions().readonly() {
+        let mut permissions = meta.permissions();
+        #[allow(clippy::permissions_set_readonly_false)] // Windows-only staging file.
+        permissions.set_readonly(false);
+        fs::set_permissions(path, permissions).map_err(err)?;
+    }
+    fs::remove_file(path).map_err(err)
 }
 
 // Both endpoints are directories. The destination was reserved exclusively
@@ -218,7 +368,7 @@ pub(super) fn tree(
     to: &Path,
     phase: &'static str,
     notify: Report<'_>,
-    known: Option<&Fingerprint>,
+    known: Option<(&Fingerprint, u8)>,
 ) -> Result<Fingerprint, String> {
     if !plain(from)?.is_dir() || !plain(to)?.is_dir() {
         return Err("The website folder is missing.".into());
@@ -228,7 +378,7 @@ pub(super) fn tree(
     if to.starts_with(&from) || from.starts_with(&to) {
         return Err("Choose a separate destination outside the site.".into());
     }
-    let (total_files, total_bytes) = if let Some(fingerprint) = known {
+    let (total_files, total_bytes) = if let Some((fingerprint, _)) = known {
         (fingerprint.files, fingerprint.size)
     } else {
         let mut stats = SiteProgress {
@@ -253,14 +403,24 @@ pub(super) fn tree(
         hash: Sha256::new(),
         report: Fingerprint::default(),
         buffer: vec![0; 128 * 1024],
+        live: known.is_none(),
+        legacy: matches!(known, Some((_, 1))),
+        staged: BTreeMap::new(),
+        previous: BTreeMap::new(),
+        changed: None,
     };
     copy.publish(0, None);
     copy.copy(&from, &to, 0)?;
-    if (copy.report.files, copy.report.size) != (total_files, total_bytes) {
-        return Err(
-            "File counts or sizes changed during the copy. Check the source and try again.".into(),
-        );
+    if copy.live {
+        copy.activity.total_files = copy.report.files;
+        copy.activity.total_bytes = copy.report.size;
+        copy.publish(0, None);
+        copy.recheck(&to)?;
+    } else if (copy.report.files, copy.report.size) != (total_files, total_bytes) {
+        return Err(super::MISMATCH.into());
     }
+    copy.activity.total_files = copy.report.files;
+    copy.activity.total_bytes = copy.report.size;
     copy.publish(0, None);
     copy.report.digest = format!("{:x}", copy.hash.finalize());
     Ok(copy.report)

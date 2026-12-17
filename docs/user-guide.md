@@ -183,6 +183,8 @@ Open **Snapshots and cloning → Clone site**. Choose a project name, local doma
 
 ![Cloning a site with file counts, transferred bytes and the current directory](screenshots/clone-progress.png)
 
+After copying, LiteAMP checks for new, edited or deleted files. It updates the copy without recopying unchanged files. If the site keeps changing after three checks, LiteAMP stops and identifies a path to investigate. Pause the editor, build task or log writer that is changing that path, then try again.
+
 If nothing changes for 20 seconds, LiteAMP shows how long it has been waiting. A quiet period can occur while starting a database or waiting for a server to finish importing SQL. Keep the app open until it reports completion or an error.
 
 LiteAMP updates the standard configuration of sites created from its Joomla and WordPress templates. The copied CMS accounts keep their passwords. WordPress gets new salts and new home and site URLs. Joomla gets a new secret and updated temporary and log paths. **Review custom settings before starting the clone**, especially for existing-folder projects. Check `.env`, hard-coded links, plugin settings, external databases, webhooks, payment providers and email delivery.

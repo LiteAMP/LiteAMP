@@ -168,7 +168,7 @@ impl Manager {
         }
         let m: Manifest =
             serde_json::from_slice(&fs::read(path).map_err(err)?).map_err(|_| MISMATCH)?;
-        if m.version != 1
+        if !matches!(m.version, 1 | 2)
             || m.project_id != self.cfg.selected
             || m.info.id != id
             || m.dumps.len() > 2
@@ -319,7 +319,7 @@ impl Manager {
             databases,
         };
         let manifest = Manifest {
-            version: 1,
+            version: 2,
             project_id: self.cfg.selected.clone(),
             root: root.to_owned(),
             info,
@@ -407,7 +407,7 @@ impl Manager {
             &next,
             "verify",
             report,
-            Some(&manifest.tree),
+            Some((&manifest.tree, manifest.version)),
         )? != manifest.tree
         {
             return Err(MISMATCH.into());

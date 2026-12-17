@@ -38,7 +38,7 @@ fn site_progress_reports_real_totals_and_distinguishes_safety_copies() {
         .unwrap();
     assert_eq!(
         phases(),
-        ["prepare", "pause", "scan", "copy", "save", "resume"]
+        ["prepare", "pause", "scan", "copy", "recheck", "save", "resume"]
     );
     {
         let observed = events.lock().unwrap();
@@ -88,11 +88,106 @@ fn site_progress_reports_real_totals_and_distinguishes_safety_copies() {
             "pause",
             "scan",
             "copy",
+            "recheck",
             "resume",
             "configure",
             "save"
         ]
     );
+}
+
+#[test]
+fn restore_reads_version_one_snapshots_with_inline_file_hashing() {
+    use sha2::{Digest, Sha256};
+    let (_tmp, mut w, root) = project();
+    fs::remove_dir_all(root.join("uploads")).unwrap();
+    w.site_snapshot("Original").unwrap();
+    let id = w.site_snapshots().unwrap().pop().unwrap().id;
+    let path = w.site_dir().unwrap().join(&id).join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    // Version 1 fed each file's raw bytes directly into the directory hash.
+    let mut hash = Sha256::new();
+    hash.update(b"D");
+    hash.update(9u64.to_le_bytes());
+    hash.update(b".htaccessF");
+    hash.update(5u64.to_le_bytes());
+    hash.update(b"helloE");
+    manifest["version"] = 1.into();
+    manifest["tree"]["digest"] = format!("{:x}", hash.finalize()).into();
+    fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    fs::write(root.join(".htaccess"), "after").unwrap();
+    w.site_restore(&id).unwrap();
+    assert_eq!(fs::read(root.join(".htaccess")).unwrap(), b"hello");
+}
+
+#[test]
+fn snapshot_uses_the_stable_copy_when_inventory_totals_change() {
+    let (_tmp, mut w, root) = project();
+    let config = root.join(".htaccess");
+    let changed = std::sync::atomic::AtomicBool::new(false);
+    w.site_snapshot_with_progress("Editing", &|event| {
+        if event.phase == "copy" && !changed.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            // Saved after counting but before the first file is copied.
+            fs::write(&config, "new settings").unwrap();
+        }
+    })
+    .unwrap();
+    let saved = w.site_snapshots().unwrap().pop().unwrap();
+    assert_eq!((saved.files, saved.size), (2, 14));
+    fs::write(&config, "after").unwrap();
+    w.site_restore(&saved.id).unwrap();
+    assert_eq!(fs::read_to_string(config).unwrap(), "new settings");
+}
+
+#[test]
+fn snapshot_rechecks_files_already_copied_and_tracks_additions_and_deletions() {
+    let (_tmp, mut w, root) = project();
+    let changed = std::sync::atomic::AtomicBool::new(false);
+    w.site_snapshot_with_progress("During edits", &|event| {
+        if event.phase == "recheck" && !changed.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            fs::write(root.join(".htaccess"), "updated").unwrap();
+            fs::remove_dir_all(root.join("uploads")).unwrap();
+            fs::create_dir(root.join("assets")).unwrap();
+            fs::write(root.join("assets/new"), "test").unwrap();
+        }
+    })
+    .unwrap();
+    let saved = w.site_snapshots().unwrap().pop().unwrap();
+    assert_eq!((saved.files, saved.size), (2, 11));
+    fs::write(root.join(".htaccess"), "after").unwrap();
+    w.site_restore(&saved.id).unwrap();
+    assert_eq!(fs::read(root.join(".htaccess")).unwrap(), b"updated");
+    assert_eq!(fs::read(root.join("assets/new")).unwrap(), b"test");
+    assert!(!root.join("uploads").exists());
+}
+
+#[test]
+fn repeated_changes_abort_without_publishing_a_partial_snapshot() {
+    let (_tmp, mut w, root) = project();
+    let error = w
+        .site_snapshot_with_progress("Busy", &|event| {
+            if event.phase == "recheck" && event.files == 0 {
+                fs::write(root.join(".htaccess"), vec![1; event.total_bytes as usize]).unwrap();
+            }
+        })
+        .unwrap_err();
+    assert!(error.contains(".htaccess") && !error.contains(root.to_str().unwrap()));
+    assert!(w.site_snapshots().unwrap().is_empty());
+    assert_eq!(fs::read_dir(w.site_dir().unwrap()).unwrap().count(), 0);
+}
+
+#[test]
+fn snapshot_restore_rejects_added_files_without_touching_the_live_site() {
+    let (_tmp, mut w, root) = project();
+    w.site_snapshot("Snapshot").unwrap();
+    let saved = w.site_snapshots().unwrap().pop().unwrap();
+    let files = w.site_dir().unwrap().join(&saved.id).join("files");
+    fs::write(files.join("unexpected.php"), "changed").unwrap();
+    fs::write(root.join(".htaccess"), "current").unwrap();
+    assert_eq!(w.site_restore(&saved.id).unwrap_err(), MISMATCH);
+    assert_eq!(fs::read(root.join(".htaccess")).unwrap(), b"current");
+    assert!(!root.join("unexpected.php").exists());
 }
 
 #[test]

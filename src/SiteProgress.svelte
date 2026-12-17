@@ -13,6 +13,7 @@
     pause: 'Preparing the source site',
     scan: 'Counting files',
     copy: 'Copying files',
+    recheck: 'Checking for file changes',
     verify: 'Checking snapshot files',
     safety: 'Saving a safety copy',
     export: 'Exporting ' + db,
@@ -29,7 +30,7 @@
   })
   const title = $derived(titles[phase] ?? 'Working on the site')
   const counting = $derived(phase === 'scan')
-  const files = $derived(['copy', 'verify', 'safety'].includes(phase))
+  const files = $derived(['copy', 'recheck', 'verify', 'safety'].includes(phase))
   const sql = $derived(['export', 'import', 'restore', 'rollback', 'checkDatabase'].includes(phase))
   const total = $derived(files ? activity?.totalFiles : sql ? activity?.totalBytes : 0)
   const done = $derived((files ? activity?.files : activity?.bytes) ?? 0)
@@ -73,8 +74,8 @@
     </div>
     {#if activity && (files || counting)}
       <div class="between stats">
-        <span>{count.format(activity.files)}{total ? ' of ' + count.format(total) : ''} files{counting ? ' found' : ''}</span>
-        <span>{bytes(activity.bytes)}{activity.totalBytes ? ' of ' + bytes(activity.totalBytes) : ''}</span>
+        <span>{count.format(activity.files)}{total && done <= total ? ' of ' + count.format(total) : ''} files{counting ? ' found' : phase === 'recheck' ? ' checked' : ''}</span>
+        <span>{bytes(activity.bytes)}{activity.totalBytes && activity.bytes <= activity.totalBytes ? ' of ' + bytes(activity.totalBytes) : ''}</span>
       </div>
       {#if activity.folder}
         <div class="folder meta" dir="auto">{activity.folder}</div>
