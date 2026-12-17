@@ -1,29 +1,65 @@
 name: Release
-run-name: ${{ github.event_name == 'workflow_dispatch' && 'Test packages for' || 'Draft release for' }} ${{ github.ref_name }}
+run-name: ${{ github.event_name == 'workflow_dispatch' && !inputs.create_draft && 'Test packages for' || 'Check release on' }} ${{ github.ref_name }}
 
 on:
   push:
+    # The release helper pushes main and the version tag atomically. Either
+    # event can recover the other, but both must see the same tagged commit.
+    branches: [main]
     tags: ['v*']
-  # Running this from the Actions tab is always a dry run.
   workflow_dispatch:
+    inputs:
+      create_draft:
+        description: Create a draft for the selected version tag (leave unchecked to test packages)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.sha }}-${{ github.event_name == 'workflow_dispatch' && !inputs.create_draft && 'test' || 'draft' }}
   cancel-in-progress: false
 
 jobs:
+  plan:
+    name: Check the tag and existing releases
+    if: github.event_name != 'push' || !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      # GitHub hides unpublished drafts from read-only tokens.
+      contents: write
+    outputs:
+      package: ${{ steps.check.outputs.package }}
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - id: check
+        env:
+          LITEAMP_CREATE_DRAFT: ${{ inputs.create_draft }}
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release-event.mjs
+
   packages:
+    needs: plan
+    if: needs.plan.outputs.package == 'true'
     uses: ./.github/workflows/desktop.yml
     with:
       package: true
 
   draft:
     name: Verify downloads and create a draft
-    if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: packages
+    if: needs.plan.outputs.tag != ''
+    needs: [plan, packages]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -31,12 +67,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Require the tagged commit on main
-        run: |
-          git merge-base --is-ancestor HEAD origin/main
-          test "$(git rev-parse "refs/tags/$GITHUB_REF_NAME^{commit}")" = "$(git rev-parse HEAD)"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
@@ -48,5 +81,7 @@ jobs:
           merge-multiple: true
       - name: Verify installers and draft the GitHub release
         env:
+          LITEAMP_CREATE_DRAFT: ${{ inputs.create_draft }}
+          LITEAMP_RELEASE_TAG: ${{ needs.plan.outputs.tag }}
           GH_TOKEN: ${{ github.token }}
         run: node scripts/draft.mjs

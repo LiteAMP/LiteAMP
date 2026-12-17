@@ -1,15 +1,12 @@
-import { execFileSync } from 'node:child_process'
 import { appendFileSync } from 'node:fs'
 import { releaseInfo, verify } from './packages.mjs'
-
-const gh = args => execFileSync('gh', args, { encoding: 'utf8' }).trim()
+import { currentPlan, gh, releaseExists } from './release-event.mjs'
 
 // All uploads are drafts. Only a human publishes them after inspecting the
 // generated notes, testing the downloads and confirming the release channel.
 export function createDraft(info, output = 'release-output', run = gh) {
   const files = verify(info, output)
-  const tags = run(['api', 'repos/{owner}/{repo}/releases', '--paginate', '--jq', '.[].tag_name'])
-  if (tags.split(/\r?\n/).includes(info.tag)) {
+  if (releaseExists(info.tag, run)) {
     throw new Error('A release or draft already exists for ' + info.tag + '. Review it before retrying.')
   }
   const notes = [
@@ -27,11 +24,12 @@ export function createDraft(info, output = 'release-output', run = gh) {
 
 if (import.meta.main) {
   const env = process.env
-  if (env.GITHUB_ACTIONS !== 'true' || env.GITHUB_EVENT_NAME !== 'push' ||
-      env.GITHUB_REF_TYPE !== 'tag' || !env.GITHUB_REF_NAME || !env.GH_TOKEN) {
-    throw new Error('Draft creation is only available on a GitHub Actions tag push.')
+  // Check the fresh checkout again in case the tag changed during packaging.
+  const plan = currentPlan(env)
+  if (!plan.tag || plan.tag !== env.LITEAMP_RELEASE_TAG || !env.GH_TOKEN) {
+    throw new Error('Draft unavailable. ' + plan.reason)
   }
-  const url = createDraft(releaseInfo(env.GITHUB_REF_NAME))
+  const url = createDraft(releaseInfo(plan.tag))
   console.log(url)
   appendFileSync(env.GITHUB_STEP_SUMMARY, '[Review the draft release](' + url + ')\n')
 }

@@ -48,28 +48,15 @@ The preview command shows the proposed version and tag. It does not write files 
 
 For Debian, the beta version inside the package is `1.0.0~beta.1` so an upgrade to `1.0.0` sorts correctly. LiteAMP and the download name use standard semantic versioning.
 
-## Prepare the first source commit
-
-Skip this step once the project files are tracked. Review the source and exclude local projects, runtime downloads, signing keys and unrelated files. The following paths cover the app, workflows, build scripts and documentation.
-
-```sh
-git add -- .gitattributes .github .gitignore Cargo.lock Cargo.toml LICENSE Makefile README.md crates docs index.html package-lock.json package.json public scripts src src-tauri tsconfig.json vite.config.ts
-git diff --cached --stat
-git diff --cached --check
-git commit -m "Add LiteAMP desktop app and beta release automation"
-```
-
-The commit stays local until pushed. Verify that `origin` points to the intended GitHub repository, GitHub Actions is enabled, and your account can push workflows, main and version tags. The release job uses the repository's built-in token with contents write access. No personal token or signing material belongs in the repository.
-
 ## Create a draft when ready to share
 
-**The next command pushes code and a tag to GitHub.** In a public repository, both are visible even while the release is a draft. Review the commits on main before proceeding.
+**The next command pushes code and a tag to GitHub.** Both are public even while the release is a draft. Review the commits on main, check `origin`, and confirm the version with `make release PUSH=1 DRY_RUN=1`.
 
 ```sh
-make release 1.0.0-beta.1 PUSH=1
+make release PUSH=1
 ```
 
-The npm equivalent is `npm run release -- 1.0.0-beta.1 --push`. To advance to the next beta and start a draft in one step, use `make release PUSH=1`. This sends the build to GitHub Actions. Preview this path with `make release PUSH=1 DRY_RUN=1`.
+From `1.0.0-beta.1`, the command requests a draft of `1.0.0-beta.2`. To choose that version explicitly, use `make release 1.0.0-beta.2 PUSH=1` or `npm run release -- 1.0.0-beta.2 --push`. GitHub Actions uses the repository's built-in token. Keep personal tokens and signing material out of the repository.
 
 The helper requires main, a clean index and clean tracked files. It leaves untracked files alone. It checks for duplicate tags and newer remote commits, synchronizes npm, Tauri and Cargo versions, commits only the six version files if needed, and pushes main and the annotated tag together. It never force-pushes.
 
@@ -77,8 +64,8 @@ If branch protections require a pull request, update the version with `npm run r
 
 ### On GitHub
 
-1. **Actions → Release → Run workflow** tests the packages without creating a release. Select the branch to test. The workflow retains the three package artifacts for 14 days.
-2. A `v*` tag push runs the same [desktop matrix](../.github/workflows/desktop.yml) with release packaging. It checks versions, formatting, the UI build, locked dependencies and offline Rust tests. The tag must match the app version and point to a commit on main.
+1. To test packaging, choose **Actions → Release → Run workflow**, select a branch and leave **Create a draft** unchecked. The workflow retains the three package artifacts for 14 days.
+2. The [Release workflow](../.github/workflows/release.yml) checks both version tag pushes and main pushes. Either event can start packaging when the version tag points to that exact commit on main. Ordinary main pushes stop after the check. Runs for the same release commit are serialized so a second event can see the first draft and skip it. The [desktop matrix](../.github/workflows/desktop.yml) checks versions, formatting, the UI build, locked dependencies and offline Rust tests.
 3. The [release workflow](../.github/workflows/release.yml) checks the three package hashes, includes a combined `SHA256SUMS` and creates a [draft with generated release notes](https://cli.github.com/manual/gh_release_create). Beta tags get the **pre-release** flag and cannot become [Latest](https://docs.github.com/en/rest/releases/releases#create-a-release).
 4. Open the draft from the job summary or **Releases**. Check the tag, notes, prerelease checkbox, installers and checksums. Edit the notes to highlight changes and known issues. Only then select **Publish release**.
 
@@ -95,6 +82,7 @@ After beta acceptance, preview with `make release 1.0.0 STABLE=1 DRY_RUN=1`. The
 
 ## Recovery
 
+- **A tag exists but no draft started** — Check both the main and tag runs in [Actions](https://github.com/LiteAMP/LiteAMP/actions/workflows/release.yml) and look for an existing draft. For tags containing the recovery workflow, use `gh workflow run release.yml --ref v1.0.0-beta.2 -f create_draft=true` with the actual tag. The workflow checks the tag and its commit again before creating a draft. Never move a published tag.
 - **Local check or push fails** — Read the reported error and inspect `git status`, the latest commit and the local tag. A failed atomic push can leave a local commit and tag. Use the printed retry command after correcting the cause.
 - **A build fails** — Check the failed platform log. Retry transient errors from the original Actions run. For a source fix, use a new beta number.
 - **Draft already exists or upload is incomplete** — The workflow refuses to replace a draft or published release. Review the existing assets. For a partial draft, complete it from verified artifacts of the same run or start a new beta. Keep published tags unchanged.
