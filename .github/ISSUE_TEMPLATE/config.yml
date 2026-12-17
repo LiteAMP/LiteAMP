@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Ask a question
+    url: https://github.com/LiteAMP/LiteAMP/discussions/categories/q-a
+    about: Get help with installation, setup and local development in Discussions.
+  - name: Report a vulnerability privately
+    url: https://github.com/LiteAMP/LiteAMP/blob/main/SECURITY.md
+    about: Follow the private reporting instructions before sharing sensitive details.
+  - name: Troubleshoot a local site
+    url: https://github.com/LiteAMP/LiteAMP/blob/main/docs/user-guide.md#troubleshooting
+    about: Check runtime paths, port conflicts, database connections and test mail.

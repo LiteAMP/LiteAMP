@@ -1,0 +1,42 @@
+# Contributing to LiteAMP
+
+Please follow our [community guidelines](CODE_OF_CONDUCT.md). If you're looking for help with setup, [ask in Discussions](https://github.com/LiteAMP/LiteAMP/discussions/categories/q-a).
+
+You can help by trying the beta, improving a confusing instruction, or fixing a bug. Search [existing issues](https://github.com/LiteAMP/LiteAMP/issues) first. If someone reported the same problem, add the steps or platform details that helped you reproduce it.
+
+**Report suspected vulnerabilities privately** using [SECURITY.md](SECURITY.md). Public issues, pull requests and screenshots can expose passwords, project paths and captured mail. Use fictional data and remove personal details, tokens and connection strings before sharing.
+
+## Try the beta
+
+Choose a [release](https://github.com/LiteAMP/LiteAMP/releases) and follow the [installation guide](docs/user-guide.md#install-liteamp). Use a disposable project for experiments. Back up databases before testing an upgrade.
+
+1. Install Apache and PHP, then choose **Welcome → Start & open**. Check the PHP version and available database drivers.
+2. Try one everyday task, such as switching projects, sending test mail or reopening the dashboard from the tray.
+3. Stop the project and start it again. Check that its settings survived and that **Stop & Quit** releases its ports.
+
+If anything goes wrong, include the version and platform from **About LiteAMP**, the shortest steps you can repeat, and what you expected. A report from one platform is useful.
+
+## Run from source
+
+Install Node.js 24, stable Rust and the [platform prerequisites](docs/user-guide.md#build-and-test). From the repository root, run
+
+```sh
+npm ci
+npm run desktop
+```
+
+The Svelte interface lives in `src/`, the desktop and tray integration in `src-tauri/`, and service management in `crates/engine/`. For changes that affect a running site, follow the [runtime setup guide](docs/user-guide.md#run-your-first-site).
+
+## Open a pull request
+
+Keep the change focused. Explain what users will notice, link any related issue, and describe how you tested it. For a bug fix, add a regression test where practical. For a visible change, a cropped screenshot helps reviewers.
+
+Run the checks that apply to your change.
+
+```sh
+npm run check
+cargo fmt --all -- --check
+cargo test --workspace --locked -- --test-threads=1
+```
+
+For release tooling changes, run `npm run release:check`. The [integration tests](docs/user-guide.md#optional-integration-tests) cover real servers and may use the OS credential store or download packages. Mention any checks you couldn't run.

@@ -5,16 +5,23 @@
 <h1 align="center">LiteAMP</h1>
 
 <p align="center">
-  <strong>A lightweight desktop app for local PHP development.</strong><br>
-  Start Apache and PHP, add the databases you need, and open your site in a browser.
+  <strong>Local PHP development for Windows, macOS and Linux.</strong><br>
+  Start Apache and PHP, choose a database, and open your site from one lightweight desktop app.
 </p>
 
 <p align="center">
-  <a href="#run-a-site">Get started</a> ·
+  <a href="https://github.com/LiteAMP/LiteAMP/releases"><img alt="Latest LiteAMP release including betas" src="https://img.shields.io/github/v/release/LiteAMP/LiteAMP?include_prereleases&amp;label=release&amp;color=6749ed"></a>
+  <a href="https://github.com/LiteAMP/LiteAMP/actions/workflows/desktop.yml"><img alt="Desktop builds and tests" src="https://github.com/LiteAMP/LiteAMP/actions/workflows/desktop.yml/badge.svg?branch=main"></a>
+  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/github/license/LiteAMP/LiteAMP?color=6749ed"></a>
+</p>
+
+<p align="center">
+  <strong><a href="https://github.com/LiteAMP/LiteAMP/releases">Download LiteAMP</a></strong> ·
+  <a href="#run-a-site">Quick start</a> ·
   <a href="#gallery">Screenshots</a> ·
   <a href="docs/user-guide.md">User guide</a> ·
-  <a href="https://github.com/LiteAMP/LiteAMP/releases">Releases</a> ·
-  <a href="docs/releases.md">Build a release</a>
+  <a href="CONTRIBUTING.md">Contribute</a> ·
+  <a href="#support-liteamp">Support LiteAMP</a>
 </p>
 
 <picture>
@@ -22,20 +29,29 @@
   <img src="docs/screenshots/overview.png" alt="LiteAMP running a local WordPress store with Apache, PHP and MySQL. PostgreSQL is stopped and the mail tester has four messages." width="100%">
 </picture>
 
-LiteAMP runs one project at a time. Your WordPress store can start MySQL and a test inbox, your API can use PostgreSQL, and a plain PHP page can run without either database. Each project remembers its local address, services and database credentials.
+Run a WordPress shop with MySQL and a test inbox, switch to a PostgreSQL-backed API, or open a plain PHP page with no database. LiteAMP runs one project at a time and remembers its services, local address and settings. You can use your own code or start from a PHP, WordPress or Joomla template.
+
+## Download
+
+Open [GitHub Releases](https://github.com/LiteAMP/LiteAMP/releases) and expand **Assets** on the version you want. The installer includes the desktop app. Apache, PHP and databases install separately.
+
+| Platform | Choose the file ending in | Runtime setup |
+| --- | --- | --- |
+| Windows x64 | `windows-x64-setup.exe` | Install Apache and PHP in **Settings → Runtimes**. |
+| macOS on Apple silicon | `macos-arm64.dmg` | Install Apache and PHP with Homebrew. |
+| Ubuntu 24.04 x64 | `linux-amd64.deb` | Install Apache and PHP with APT. |
+
+> **Beta** · The full stack has been tested on Windows x64. We welcome hands-on testing on macOS and Ubuntu. Installers are unsigned and the macOS app is unnotarized. [Verify the checksum](docs/releases.md#beta-acceptance-checks) and back up existing databases before upgrading.
 
 ## Run a site
 
 **Start with the included Welcome project.** All you need for your first page is Apache and PHP.
 
-1. **Get LiteAMP.** Look for a beta installer on [GitHub Releases](https://github.com/LiteAMP/LiteAMP/releases). If a package isn't available yet, [run from source](#run-from-source).
-2. **Set up Apache and PHP.** On Windows x64, open **Settings → Runtimes**, choose **Check for updates**, then install both. On macOS or Linux, [install the runtimes with your package manager](docs/user-guide.md#install-liteamp) and check **Executable paths**.
-3. **Open your first page.** In **Overview**, select **Welcome** and click **Start & open**. The page shows your PHP version and available database drivers.
-4. **Bring your own code.** Choose **Add project → Existing folder** and select your site's document root. If your framework has a `public` folder containing `index.php`, select that folder.
+1. **Set up Apache and PHP.** On Windows, open **Settings → Runtimes**, choose **Check for updates**, then install both. On macOS or Linux, [follow the platform instructions](docs/user-guide.md#install-liteamp) and check **Executable paths**.
+2. **Open your first page.** In **Overview**, select **Welcome** and click **Start & open**. The page shows your PHP version and available database drivers.
+3. **Bring your own code.** Choose **Add project → Existing folder** and select your site's document root. If your framework has a `public` folder containing `index.php`, select that folder.
 
 Starting from scratch? Choose **PHP starter** to create an editable `index.php`. For **WordPress** or **Joomla**, install MySQL first, then use **Add project** to create the site, database and administrator account. [See the template walkthrough](docs/user-guide.md#create-a-project-from-a-template).
-
-> **Beta status** — The full stack has been tested on Windows x64. macOS on Apple silicon and Ubuntu x64 still need native desktop testing. The beta packages are unsigned. Use trusted projects and back up your databases before upgrading.
 
 ## Gallery
 
@@ -91,21 +107,19 @@ npm run desktop
 
 With GNU Make installed, `make dev` also starts the app. Use `make build` to package the current version without changing it.
 
-## Release shortcuts
+See [Contributing](CONTRIBUTING.md) for the code layout and test commands. The [release guide](docs/releases.md) covers the Make shortcuts, local packages and GitHub drafts.
 
-Run `make help` to see the commands. Each release shortcut updates the version and builds an installer **locally**. Add `DRY_RUN=1` to preview changes.
+## Get involved
 
-| Command | From `1.0.0-beta.1` | From `1.2.3` |
-| --- | --- | --- |
-| `make release` | `1.0.0-beta.2` | `1.2.4` |
-| `make release:minor` | `1.1.0-beta.1` | `1.3.0` |
-| `make release:major` | `2.0.0-beta.1` | `2.0.0` |
-| `make release 1.0.0-beta.1` | Rebuild that exact version | Rejected as a downgrade |
+- **Need help?** Try [troubleshooting](docs/user-guide.md#troubleshooting) or [ask a question](https://github.com/LiteAMP/LiteAMP/discussions/categories/q-a).
+- **Found a bug or have a feature request?** [Open an issue](https://github.com/LiteAMP/LiteAMP/issues/new/choose). Use sample data and remove credentials and private paths.
+- **Found a security problem?** [Report it privately](SECURITY.md).
+- **Want to help build LiteAMP?** [Test the beta or send a pull request](CONTRIBUTING.md). Please follow our [code of conduct](CODE_OF_CONDUCT.md).
 
-The installer and SHA-256 checksum go into `release-output/`. Only add `PUSH=1` when you're ready to push code and a tag to GitHub for a draft release. The first stable version, `1.0.0`, is reserved for after beta testing. See the [release guide](docs/releases.md) for the full workflow.
+## Support LiteAMP
 
-## Feedback and license
+Donations and sponsorships are welcome. If you'd like to support LiteAMP, [start a sponsorship conversation in Discussions](https://github.com/LiteAMP/LiteAMP/discussions/new?category=general&title=Supporting%20LiteAMP). Discussions are public, so keep payment and contact details private.
 
-Found a bug? [Open an issue](https://github.com/LiteAMP/LiteAMP/issues) with your OS, LiteAMP version and steps to reproduce it. Remove credentials and private paths from logs before sharing.
+You can also help by sharing your setup, improving the guide or testing a release on your platform.
 
-[MIT license](LICENSE)
+LiteAMP is open source under the [MIT license](LICENSE).

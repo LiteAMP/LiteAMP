@@ -8,7 +8,7 @@ LiteAMP runs one PHP project at a time on your computer. Apache and PHP serve th
 
 ## Install LiteAMP
 
-Choose the installer for your computer from [GitHub Releases](https://github.com/LiteAMP/LiteAMP/releases). If there is no published build for your platform, see [Build and test](#build-and-test).
+Choose the installer for your computer under **Assets** on [GitHub Releases](https://github.com/LiteAMP/LiteAMP/releases). To build your own copy, see [Build and test](#build-and-test).
 
 The beta packages lack publisher signatures and macOS notarization. [Verify your download](releases.md#beta-acceptance-checks) against the matching SHA-256 in the release's `SHA256SUMS` before installing. Keep your operating system's security checks enabled.
 

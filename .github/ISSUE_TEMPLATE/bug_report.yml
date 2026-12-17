@@ -1,0 +1,38 @@
+name: Bug report
+description: Help us reproduce a problem in LiteAMP.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This report is public. For a suspected vulnerability, follow [SECURITY.md](https://github.com/LiteAMP/LiteAMP/blob/main/SECURITY.md) instead.
+        Remove passwords, private paths, tokens and email content from anything you share.
+  - type: input
+    id: environment
+    attributes:
+      label: LiteAMP version and platform
+      description: Check About LiteAMP. Include your operating system version if you know it.
+      placeholder: "1.0.0-beta.1 on Windows 11 x64"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we reproduce it?
+      description: List your steps. Mention the project type and any relevant services or runtime versions.
+      placeholder: |
+        1. Select the Welcome project.
+        2. Choose Start & open.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What happened?
+      description: Compare the result with what you expected. Include the exact error message if you can share it safely.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Additional details
+      description: A short, redacted log excerpt, cropped screenshot or workaround can help. Keep full logs and workspace files private.
