@@ -2,8 +2,10 @@
 //! only the short-lived leaf key. An explicit, fingerprint-bound action is
 //! required to add or remove trust. No arbitrary file can be imported here.
 use crate::{
-    config::{private_dir, valid_domain, write_atomic},
-    domains, Manager,
+    config::{private_dir, write_atomic},
+    domains,
+    router::validate_hosts,
+    Manager, Project,
 };
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
@@ -100,10 +102,14 @@ impl Authority {
     fn der(&self) -> Result<Vec<u8>, String> {
         Ok(pem::parse(&self.cert).map_err(error)?.into_contents())
     }
-    fn issue(&self, host: &str, work: &Path) -> Result<SiteCertificate, String> {
-        if host != "127.0.0.1" && !valid_domain(host) {
-            return Err("Only loopback hostnames are allowed.".into());
-        }
+    fn issue(
+        &self,
+        host: &str,
+        aliases: &[String],
+        wildcard: bool,
+        work: &Path,
+    ) -> Result<SiteCertificate, String> {
+        validate_hosts(host, aliases, wildcard)?;
         let key = KeyPair::from_pem(&self.key).map_err(error)?;
         let issuer = Issuer::from_ca_cert_pem(&self.cert, key).map_err(error)?;
         let leaf = KeyPair::generate().map_err(error)?;
@@ -112,7 +118,12 @@ impl Authority {
         } else {
             host
         };
-        let mut params = cert_params(name, vec![host.into()], 30)?;
+        let mut names = vec![host.to_owned()];
+        names.extend_from_slice(aliases);
+        if wildcard {
+            names.push(format!("*.{host}"));
+        }
+        let mut params = cert_params(name, names, 30)?;
         params.is_ca = IsCa::ExplicitNoCa;
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
@@ -127,8 +138,27 @@ impl Authority {
     }
 }
 
-pub(crate) fn issue(home: &Path, host: &str, work: &Path) -> Result<SiteCertificate, String> {
-    Authority::load(home)?.issue(host, work)
+pub(crate) fn issue(
+    home: &Path,
+    project: &Project,
+    work: &Path,
+) -> Result<SiteCertificate, String> {
+    Authority::load(home)?.issue(project.hostname(), &project.aliases, project.wildcard, work)
+}
+
+#[cfg(test)]
+pub(crate) fn test_certificate(
+    host: &str,
+    aliases: &[String],
+    wildcard: bool,
+    work: &Path,
+) -> (SiteCertificate, PathBuf) {
+    // Exercise the real issuance path without touching OS trust or credentials.
+    let ca = Authority::new().unwrap();
+    let site = ca.issue(host, aliases, wildcard, work).unwrap();
+    let path = work.join("issuer.crt");
+    fs::write(&path, ca.cert).unwrap();
+    (site, path)
 }
 
 impl Manager {
@@ -416,12 +446,21 @@ mod tests {
     fn leaf_keys_rotate_without_exporting_the_ca_key() {
         let root = tempfile::tempdir().unwrap();
         let ca = Authority::new().unwrap();
-        let a = ca.issue("demo.localhost", root.path()).unwrap();
+        let a = ca.issue("demo.localhost", &[], false, root.path()).unwrap();
         let key = fs::read_to_string(a.key).unwrap();
         assert_ne!(key, ca.key);
         assert_ne!(fs::read_to_string(a.cert).unwrap(), ca.cert);
-        let b = ca.issue("127.0.0.1", root.path()).unwrap();
+        let b = ca.issue("127.0.0.1", &[], false, root.path()).unwrap();
         assert_ne!(key, fs::read_to_string(b.key).unwrap());
-        assert!(ca.issue("example.com", root.path()).is_err());
+        assert!(ca.issue("example.com", &[], false, root.path()).is_err());
+        assert!(ca
+            .issue(
+                "demo.localhost",
+                &["example.com".into()],
+                false,
+                root.path()
+            )
+            .is_err());
+        assert!(ca.issue("127.0.0.1", &[], true, root.path()).is_err());
     }
 }

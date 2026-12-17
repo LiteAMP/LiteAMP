@@ -165,6 +165,9 @@ CONFIG;
     ];
     require getcwd() . '/wp-load.php';
     require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+    if ($wp_version !== $liteamp['version']) {
+        exit(1);
+    }
 
     $liteampFailure = 'Invalid WordPress administrator name, email or password.';
     $liteampPassword = wp_slash($liteamp['password']);

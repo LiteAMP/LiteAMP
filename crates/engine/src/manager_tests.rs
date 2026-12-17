@@ -26,6 +26,9 @@ fn project(manager: &Manager) -> Project {
         root: root.to_str().unwrap().to_owned(),
         port: manager.cfg.alternative().unwrap(),
         host: "".into(),
+        aliases: vec![],
+        wildcard: false,
+        rewrite: Default::default(),
         https: false,
         https_port: 8443,
         mail: false,
@@ -465,7 +468,16 @@ fn old_projects_load_without_changing_urls_or_enabling_services() {
     let port = manager.cfg.current().port;
     let mut saved = serde_json::to_value(&manager.cfg).unwrap();
     drop(manager);
-    for key in ["host", "https", "httpsPort", "mail", "mailPort"] {
+    for key in [
+        "host",
+        "https",
+        "httpsPort",
+        "mail",
+        "mailPort",
+        "aliases",
+        "wildcard",
+        "rewrite",
+    ] {
         saved["projects"][0].as_object_mut().unwrap().remove(key);
     }
     fs::write(file, serde_json::to_vec(&saved).unwrap()).unwrap();
@@ -474,9 +486,41 @@ fn old_projects_load_without_changing_urls_or_enabling_services() {
     assert_eq!(p.id, id);
     assert_eq!(p.address(), format!("http://127.0.0.1:{port}/"));
     assert!(!p.https && !p.mail);
+    assert!(p.aliases.is_empty() && !p.wildcard);
+    assert_eq!(p.rewrite, crate::RewriteMode::Inherit);
     assert_eq!((p.https_port, p.mail_port), (8443, 1025));
     assert!(!manager.snapshot().mail_running);
     assert!(!manager.home.join("certs").exists());
+}
+#[test]
+fn virtual_hosts_round_trip_and_reject_ambiguous_routes_in_either_order() {
+    let (_tmp, mut manager) = workspace();
+    let mut main = manager.cfg.current().clone();
+    main.aliases = vec![" PREVIEW.Localhost ".into()];
+    main.wildcard = true;
+    main.rewrite = crate::RewriteMode::Htaccess;
+    manager.save_project(main.clone()).unwrap();
+    let mut other = project(&manager);
+    other.host = "shop.localhost".into();
+    other.aliases = vec!["preview.localhost".into()];
+    assert!(manager.save_project(other.clone()).is_err());
+    other.aliases = vec!["demo.welcome.localhost".into()];
+    assert!(manager.save_project(other.clone()).is_err());
+    other.aliases = vec!["store.example.localhost".into()];
+    manager.save_project(other).unwrap();
+    main.host = "example.localhost".into();
+    assert!(manager.save_project(main).is_err());
+    let home = manager.home.clone();
+    drop(manager);
+    let manager = Manager::open(home).unwrap();
+    let main = &manager.cfg.projects[0];
+    assert_eq!(main.host, "welcome.localhost");
+    assert_eq!(main.aliases, ["preview.localhost"]);
+    assert!(main.wildcard);
+    assert_eq!(main.rewrite, crate::RewriteMode::Htaccess);
+    assert!(main.accepts_alternate("demo.welcome.localhost"));
+    assert!(!main.accepts_alternate("demo.sub.welcome.localhost"));
+    assert!(!main.accepts_alternate("user@demo.welcome.localhost"));
 }
 #[test]
 fn standard_web_ports_are_shared_across_projects_and_omitted_from_urls() {

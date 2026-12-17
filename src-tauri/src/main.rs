@@ -9,7 +9,7 @@ use liteamp_engine::{
     mail::{MailMessage, MailSummary},
     suggested_root, write_atomic, Action, Catalog, CreateTemplate, Credentials, LaunchPreferences,
     Manager as Workspace, PhpExtensions, PhpRuntime, Project, RuntimePackage, SecurityInfo,
-    ServiceId, Settings, Snapshot, TemplateCatalog, XdebugOptions,
+    ServiceId, Settings, Snapshot, TemplateCatalog, TemplateId, XdebugOptions,
 };
 use std::{
     sync::{
@@ -206,6 +206,51 @@ async fn stop_all(app: AppHandle) -> Result<Snapshot> {
 async fn save_project(app: AppHandle, project: Project) -> Result<Snapshot> {
     change(app, move |w| w.save_project(project)).await
 }
+
+#[tauri::command]
+async fn discover_projects(app: AppHandle) -> Result<liteamp_engine::Discovery> {
+    worker(move || with_workspace(&app, |w| Ok(w.discovery_scan()))?.scan()).await
+}
+
+// Persist only an explicit native folder choice. The webview never supplies a
+// scan path. Cancelling a change leaves the previous folder and review intact.
+#[tauri::command]
+async fn choose_discovery_root(
+    window: WebviewWindow,
+    app: AppHandle,
+) -> Result<Option<liteamp_engine::Discovery>> {
+    worker(move || {
+        let Some(folder) = window
+            .dialog()
+            .file()
+            .set_title("Choose a folder containing your local sites")
+            .set_parent(&window)
+            .blocking_pick_folder()
+        else {
+            return Ok(None);
+        };
+        let root = folder
+            .into_path()
+            .map_err(|e| e.to_string())?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| "Choose a folder with a UTF-8 path.")?;
+        let scan = with_workspace(&app, |w| w.set_discovery_root(root))?;
+        let _ = app.emit("liteamp", "changed");
+        Ok(Some(scan))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn disable_discovery(app: AppHandle) -> Result<Snapshot> {
+    change(app, |w| w.set_discovery_root(String::new()).map(|_| ())).await
+}
+
+#[tauri::command]
+async fn import_projects(app: AppHandle, projects: Vec<Project>) -> Result<Snapshot> {
+    change(app, move |w| w.import_projects(projects)).await
+}
 #[tauri::command]
 async fn remove_project(app: AppHandle, id: String) -> Result<Snapshot> {
     change(app, move |w| w.remove(id)).await
@@ -310,9 +355,27 @@ fn cancel_install(app: AppHandle) {
         .store(true, Ordering::Release);
 }
 #[tauri::command]
-fn template_catalog(app: AppHandle) -> Result<TemplateCatalog> {
-    let home = app.path().home_dir().map_err(|e| e.to_string())?;
-    Ok(liteamp_engine::template_catalog(&home))
+async fn template_catalog(app: AppHandle) -> Result<TemplateCatalog> {
+    worker(move || {
+        let home = app.path().home_dir().map_err(|e| e.to_string())?;
+        let data = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
+        Ok(liteamp_engine::template_catalog(&home, &data))
+    })
+    .await
+}
+#[tauri::command]
+async fn refresh_template_catalog(
+    app: AppHandle,
+    template: TemplateId,
+    force: bool,
+) -> Result<TemplateCatalog> {
+    // A slow publisher must never hold up service controls or the native event loop.
+    worker(move || {
+        let home = app.path().home_dir().map_err(|e| e.to_string())?;
+        let data = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
+        liteamp_engine::refresh_template_catalog(&home, &data, template, force)
+    })
+    .await
 }
 #[tauri::command]
 async fn choose_parent(window: WebviewWindow) -> Result<Option<String>> {
@@ -362,10 +425,10 @@ async fn open_admin(app: AppHandle) -> Result<()> {
     .await
 }
 #[tauri::command]
-async fn open_site(app: AppHandle, project_id: Option<String>) -> Result<()> {
+async fn open_site(app: AppHandle, project_id: Option<String>, host: Option<String>) -> Result<()> {
     worker(move || {
         let url = with_workspace(&app, |w| match project_id {
-            Some(id) => w.project_url(&id),
+            Some(id) => w.project_host_url(&id, host.as_deref()),
             None => w.url(),
         })?;
         app.opener()
@@ -664,6 +727,10 @@ fn main() {
             control,
             stop_all,
             save_project,
+            choose_discovery_root,
+            discover_projects,
+            disable_discovery,
+            import_projects,
             remove_project,
             select_project,
             save_settings,
@@ -678,6 +745,7 @@ fn main() {
             install_package,
             cancel_install,
             template_catalog,
+            refresh_template_catalog,
             choose_parent,
             create_template,
             cancel_template,

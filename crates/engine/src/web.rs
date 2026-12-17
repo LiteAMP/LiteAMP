@@ -1,7 +1,7 @@
 //! The managed web stack. No system configuration or service registration is used.
 
 use crate::extensions::Plan;
-use crate::router::{Route, Router};
+use crate::router::{validate_hosts, Route, Router};
 use crate::web_options::{ApacheOptions, PhpOptions};
 use std::{
     fs::{self, File},
@@ -42,6 +42,9 @@ pub struct WebConfig<'a> {
     pub work: &'a Path,
     pub port: u16,
     pub host: &'a str,
+    pub aliases: &'a [String],
+    pub wildcard: bool,
+    pub rewrite: crate::RewriteMode,
     pub tls: Option<TlsConfig<'a>>,
     pub smtp_port: Option<u16>,
     pub apache_options: ApacheOptions,
@@ -76,24 +79,6 @@ fn reserve(port: u16, protocol: &str, standard: u16) -> Result<TcpListener, Stri
     })
 }
 
-// Keep hostnames safe for the unquoted ServerName directive even if the
-// caller bypasses the project editor or the workspace is edited by hand.
-fn check_host(host: &str) -> Result<(), String> {
-    if host.len() > 253
-        || !host.split('.').all(|label| {
-            (1..=63).contains(&label.len())
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|b| b == b'-' || b.is_ascii_alphanumeric())
-        })
-    {
-        return Err("Use a valid hostname without a scheme, port or path.".into());
-    }
-    Ok(())
-}
-
 pub struct WebServer {
     pub(crate) php_version: String,
     routes: Vec<Route>,
@@ -123,7 +108,7 @@ impl WebServer {
         config.apache_options.validate()?;
         config.php_options.validate()?;
         let port = config.port;
-        check_host(config.host)?;
+        validate_hosts(config.host, config.aliases, config.wildcard)?;
         if config.tls.is_some_and(|tls| tls.port == port) {
             return Err("Choose different HTTP and HTTPS ports.".into());
         }
@@ -225,7 +210,7 @@ impl WebServer {
             #[cfg(unix)]
             php: pool,
         };
-        let mut server = server.await_ready(addr, &nonce, &error_log, plan)?;
+        let mut server = server.await_ready(addr, config.host, &nonce, &error_log, plan)?;
         #[cfg(unix)]
         {
             // The CLI and FPM can be separate installations (or changing
@@ -250,16 +235,21 @@ impl WebServer {
             }
         }
         if let Some(router) = router {
-            if addr.port() != port {
-                server
-                    .routes
-                    .push(router.attach(port, config.host, addr.port())?);
-            }
-            if let (Some(tls), Some(internal)) = (config.tls, https_port) {
-                if internal != tls.port {
-                    server
-                        .routes
-                        .push(router.attach(tls.port, config.host, internal)?);
+            for (public, internal) in [
+                Some((port, addr.port())),
+                config.tls.map(|tls| tls.port).zip(https_port),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if public != internal {
+                    server.routes.push(router.attach(
+                        public,
+                        config.host,
+                        config.aliases,
+                        config.wildcard,
+                        internal,
+                    )?);
                 }
             }
         }
@@ -269,6 +259,7 @@ impl WebServer {
     fn await_ready(
         mut self,
         addr: SocketAddr,
+        host: &str,
         nonce: &str,
         log: &Path,
         plan: Option<&Plan>,
@@ -278,7 +269,7 @@ impl WebServer {
             if !self.is_running() {
                 break;
             }
-            if let Ok(Some((version, modules))) = probe(addr, nonce) {
+            if let Ok(Some((version, modules))) = probe(addr, host, nonce) {
                 if self.is_running() {
                     if let Some(plan) = plan {
                         let loaded = modules
@@ -328,14 +319,14 @@ impl Drop for WebServer {
     }
 }
 
-fn probe(addr: SocketAddr, nonce: &str) -> std::io::Result<Option<(String, String)>> {
+fn probe(addr: SocketAddr, host: &str, nonce: &str) -> std::io::Result<Option<(String, String)>> {
     let timeout = Duration::from_millis(350);
     let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     write!(
         stream,
-        "GET /_liteamp-{nonce}.php HTTP/1.0\r\nHost: {addr}\r\nCookie: XDEBUG_IGNORE=1\r\nConnection: close\r\n\r\n"
+        "GET /_liteamp-{nonce}.php HTTP/1.0\r\nHost: {host}\r\nCookie: XDEBUG_IGNORE=1\r\nConnection: close\r\n\r\n"
     )?;
     let mut response = String::new();
     stream.take(8192).read_to_string(&mut response)?;
@@ -402,6 +393,37 @@ fn command(program: &Path, work: &Path, log: &Path) -> Result<Command, String> {
     Ok(cmd)
 }
 
+// Apache's * in ServerAlias can span several labels. Restrict the Host header
+// on every request, including keep-alive requests and direct high ports, to
+// the same one-label scope as the router and TLS certificate. Inputs have
+// passed validate_hosts, so only dots need to be escaped in the expression.
+fn host_options(config: &WebConfig<'_>, port: u16, https: bool) -> String {
+    if config.aliases.is_empty() && !config.wildcard {
+        return if https {
+            String::new()
+        } else {
+            "ServerAlias 127.0.0.1".into()
+        };
+    }
+    let mut aliases = config.aliases.to_vec();
+    let mut names = vec![config.host.replace('.', "[.]")];
+    names.extend(config.aliases.iter().map(|alias| alias.replace('.', "[.]")));
+    if config.wildcard {
+        aliases.push(format!("*.{}", config.host));
+        let max = (252 - config.host.len()).min(63);
+        names.push(format!("(?!-)[a-z0-9-]{{1,{max}}}(?<!-)[.]{}", names[0]));
+    }
+    let aliases = aliases.join(" ");
+    let names = names.join("|");
+    format!(
+        r#"ServerAlias {aliases}
+  UseCanonicalName Off
+  <If "%{{HTTP_HOST}} !~ /^(?:{names})(?::{port})?$/i">
+    Require all denied
+  </If>"#
+    )
+}
+
 fn apache_config(
     base: &Path,
     root: &Path,
@@ -413,6 +435,8 @@ fn apache_config(
 ) -> Result<String, String> {
     let (port, host, tls) = (config.port, config.host, config.tls);
     let modules = platform::module_dir(base);
+    let (extra_modules, directory_rules) = crate::rewrites::directives(config, root, &modules)?;
+    let http_hosts = host_options(config, port, false);
     let cache = tls.is_some() && modules.join("mod_socache_shmcb.so").is_file();
     let mut directives = String::new();
     for name in ["authz_core", "alias", "mime", "dir"]
@@ -445,11 +469,13 @@ fn apache_config(
             let key = path(&key)?;
             let port = tls.port;
             let bind = https_bind.unwrap_or(port);
+            let https_hosts = host_options(config, port, true);
             format!(
                 r#"
 Listen 127.0.0.1:{bind} https
 <VirtualHost 127.0.0.1:{bind}>
   ServerName https://{host}:{port}
+  {https_hosts}
   SSLEngine on
   SSLProtocol -all +TLSv1.2 +TLSv1.3
   SSLCertificateFile "{cert}"
@@ -471,11 +497,6 @@ Listen 127.0.0.1:{bind} https
         fs::write(&types, "text/html html htm\ntext/css css\ntext/javascript js mjs\ntext/plain txt\napplication/json json\nimage/png png\nimage/jpeg jpg jpeg\nimage/svg+xml svg\nimage/webp webp\nfont/woff2 woff2\n").map_err(io_error)?;
     }
     let types = path(&types)?;
-    let fallback = if config.apache_options.front_controller && root.join("index.php").is_file() {
-        "FallbackResource /index.php"
-    } else {
-        ""
-    };
     let root = path(root)?;
     let work = path(work)?;
     let apache_settings = config.apache_options.directives();
@@ -485,6 +506,7 @@ Listen 127.0.0.1:{bind} https
         r#"
 ServerRoot "{work}"
 {directives}
+{extra_modules}
 DefaultRuntimeDir "{work}"
 PidFile "{work}/httpd.pid"
 ErrorLog "{work}/error.log"
@@ -500,7 +522,7 @@ StrictHostCheck On
 UseCanonicalName On
 <VirtualHost 127.0.0.1:{http_bind}>
   ServerName {host}:{port}
-  ServerAlias 127.0.0.1
+  {http_hosts}
 </VirtualHost>
 {https}
 
@@ -513,7 +535,7 @@ DocumentRoot "{root}"
 <Directory "{root}">
   Require all granted
   DirectoryIndex index.php index.html
-  {fallback}
+  {directory_rules}
 </Directory>
 Alias "/_liteamp-{nonce}.php" "{work}/health.php"
 <Directory "{work}">
@@ -584,10 +606,10 @@ mod tests {
             "x/y",
             "x${site}",
         ] {
-            assert!(check_host(host).is_err());
+            assert!(validate_hosts(host, &[], false).is_err());
         }
         for host in ["example.test", "hello.localhost", "127.0.0.1"] {
-            assert!(check_host(host).is_ok());
+            assert!(validate_hosts(host, &[], false).is_ok());
         }
     }
 
@@ -619,6 +641,9 @@ mod tests {
                     work: tmp.path(),
                     port: 80,
                     host: "example.localhost",
+                    aliases: &[],
+                    wildcard: false,
+                    rewrite: Default::default(),
                     tls: Some(TlsConfig {
                         port: 443,
                         key,
@@ -674,6 +699,9 @@ mod tests {
             work: absent,
             port,
             host: "127.0.0.1",
+            aliases: &[],
+            wildcard: false,
+            rewrite: Default::default(),
             tls: None,
             smtp_port: None,
             apache_options: ApacheOptions::default(),
@@ -728,6 +756,9 @@ mod tests {
                 work: &work,
                 port,
                 host: "demo.localhost",
+                aliases: &[],
+                wildcard: false,
+                rewrite: Default::default(),
                 tls: None,
                 smtp_port: None,
                 apache_options: ApacheOptions::default(),
@@ -808,6 +839,9 @@ mod tests {
                 work: &work,
                 port,
                 host: "127.0.0.1",
+                aliases: &[],
+                wildcard: false,
+                rewrite: Default::default(),
                 tls: None,
                 smtp_port: None,
                 project_id: "options",
@@ -858,10 +892,6 @@ mod tests {
     #[test]
     #[ignore = "requires managed PHP and Apache with mod_ssl and curl"]
     fn real_https_stack() {
-        use rcgen::{
-            BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
-            KeyPair, KeyUsagePurpose,
-        };
         let httpd = PathBuf::from(std::env::var_os("LITEAMP_HTTPD").unwrap());
         let php = PathBuf::from(std::env::var_os("LITEAMP_PHP").unwrap());
         let fpm = std::env::var_os("LITEAMP_FPM").map(PathBuf::from);
@@ -870,7 +900,7 @@ mod tests {
         let root = dir.path().join("café project");
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("index.php"), r#"<?php
-            echo ($_SERVER['HTTPS'] ?? 'off') . ' ' . $_SERVER['SERVER_NAME'];
+            echo ($_SERVER['HTTPS'] ?? 'off') . ' ' . $_SERVER['SERVER_NAME'] . ':' . $_SERVER['SERVER_PORT'];
             if (function_exists('mail')) {
                 echo ' mail ' . (PHP_OS_FAMILY === 'Windows' ? ini_get('SMTP') . ':' . ini_get('smtp_port') : ini_get('sendmail_path'));
             }
@@ -878,27 +908,9 @@ mod tests {
 
         // Trust this temporary issuer only for the curl call below.
         let host = "store.localhost";
-        let ca = dir.path().join("local ca.pem");
-        let cert = dir.path().join("store.pem");
-        let key = dir.path().join("store.key");
-        let mut params = CertificateParams::default();
-        params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
-        params
-            .distinguished_name
-            .push(DnType::CommonName, "LiteAMP ephemeral test root");
-        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-        let ca_key = KeyPair::generate().unwrap();
-        fs::write(&ca, params.self_signed(&ca_key).unwrap().pem()).unwrap();
-        let issuer = Issuer::new(params, ca_key);
-        let mut leaf = CertificateParams::new(vec![host.into()]).unwrap();
-        leaf.distinguished_name.push(DnType::CommonName, host);
-        leaf.extended_key_usages
-            .push(ExtendedKeyUsagePurpose::ServerAuth);
-        leaf.not_before = time::OffsetDateTime::now_utc() - time::Duration::days(1);
-        leaf.not_after = leaf.not_before + time::Duration::days(2);
-        let secret = KeyPair::generate().unwrap();
-        fs::write(&key, secret.serialize_pem()).unwrap();
-        fs::write(&cert, leaf.signed_by(&secret, &issuer).unwrap().pem()).unwrap();
+        let aliases = ["outlet.localhost".into(), "eu.storefront.localhost".into()];
+        let (site, ca) =
+            crate::tls::test_certificate(host, &aliases, true, &dir.path().join("certs"));
 
         let (port, secure) = if std::env::var_os("LITEAMP_TEST_STANDARD_PORTS").is_some() {
             (80, 443)
@@ -909,49 +921,85 @@ mod tests {
                 sockets[1].local_addr().unwrap().port(),
             )
         };
-        let mut server = WebServer::start(WebConfig {
-            httpd: &httpd,
-            php: &php,
-            fpm: fpm.as_deref(),
-            root: &root,
-            work: &work,
-            port,
-            host,
-            tls: Some(TlsConfig {
-                port: secure,
-                cert: &cert,
-                key: &key,
-            }),
-            smtp_port: Some(1025),
-            apache_options: ApacheOptions::default(),
-            php_options: PhpOptions::default(),
-            project_id: "https",
-        })
+        let mut router = Router::default();
+        let mut server = WebServer::start_managed(
+            &mut router,
+            None,
+            WebConfig {
+                httpd: &httpd,
+                php: &php,
+                fpm: fpm.as_deref(),
+                root: &root,
+                work: &work,
+                port,
+                host,
+                aliases: &aliases,
+                wildcard: true,
+                rewrite: Default::default(),
+                tls: Some(TlsConfig {
+                    port: secure,
+                    cert: &site.cert,
+                    key: &site.key,
+                }),
+                smtp_port: Some(1025),
+                apache_options: ApacheOptions::default(),
+                php_options: PhpOptions::default(),
+                project_id: "https",
+            },
+        )
         .unwrap_or_else(|e| {
             panic!(
                 "{e}\n{}",
                 fs::read_to_string(work.join("error.log")).unwrap_or_default()
             )
         });
-        let plain = request(port, host, "/");
-        assert!(plain.contains("off store.localhost mail "), "{plain}");
-        let out = https_request(host, secure, &ca);
-        assert!(
-            out.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&out.stderr),
-            fs::read_to_string(work.join("error.log")).unwrap_or_default()
-        );
-        let body = String::from_utf8(out.stdout).unwrap();
-        assert!(body.starts_with("on store.localhost mail "), "{body}");
-        #[cfg(windows)]
-        assert!(body.ends_with("127.0.0.1:1025"), "{body}");
-        #[cfg(unix)]
-        assert!(body.ends_with(" --liteamp-sendmail 1025"), "{body}");
-        assert_eq!(
-            https_request("wrong.localhost", secure, &ca).status.code(),
-            Some(60)
-        );
+        for name in [
+            host,
+            &aliases[0],
+            &aliases[1],
+            "tenant-2.store.localhost",
+            "a.store.localhost",
+        ] {
+            let plain = request(port, name, "/");
+            assert!(
+                plain.contains(&format!("off {name}:{port} mail ")),
+                "{plain}"
+            );
+            let out = https_request(name, secure, &ca);
+            assert!(
+                out.status.success(),
+                "{name}: {}\n{}",
+                String::from_utf8_lossy(&out.stderr),
+                fs::read_to_string(work.join("error.log")).unwrap_or_default()
+            );
+            let body = String::from_utf8(out.stdout).unwrap();
+            assert!(
+                body.starts_with(&format!("on {name}:{secure} mail ")),
+                "{body}"
+            );
+            #[cfg(windows)]
+            assert!(body.ends_with("127.0.0.1:1025"), "{body}");
+            #[cfg(unix)]
+            assert!(body.ends_with(" --liteamp-sendmail 1025"), "{body}");
+        }
+        for name in [
+            "wrong.localhost",
+            "deep.tenant.store.localhost",
+            "tenant.outlet.localhost",
+        ] {
+            let plain = request(port, name, "/");
+            assert!(
+                plain.starts_with("HTTP/1.0 4") || plain.starts_with("HTTP/1.1 4"),
+                "{plain}"
+            );
+            let status = https_request(name, secure, &ca).status.code();
+            // Shared ports reject an unknown SNI before the TLS handshake.
+            // On high ports curl rejects unlisted names in the certificate.
+            assert!(
+                status == Some(60) || (secure == 443 && status == Some(35)),
+                "{name}: {status:?}"
+            );
+        }
         server.stop().unwrap();
         for port in [port, secure] {
             assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());

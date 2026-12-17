@@ -67,6 +67,8 @@ fn two_sites_share_standard_ports_with_independent_php_and_databases() {
         }
         p.name = format!("Site {i}");
         p.host = format!("site{i}.localhost");
+        p.aliases = vec![format!("preview{i}.localhost")];
+        p.wildcard = true;
         p.https = true;
         p.port = 80;
         p.https_port = 443;
@@ -103,17 +105,19 @@ fn two_sites_share_standard_ports_with_independent_php_and_databases() {
     assert!(w.remove(sites[0].id.clone()).is_err());
     assert!(w.save_settings(w.cfg.settings.clone()).is_err());
     for (i, p) in sites.iter().enumerate() {
-        let response = https_request(&p.host, 443, Path::new(&ca));
-        assert!(
-            response.status.success(),
-            "{}",
-            String::from_utf8_lossy(&response.stderr)
-        );
-        assert_eq!(
-            String::from_utf8(response.stdout).unwrap(),
-            format!("{i}/{}/443/{}", versions[i], p.mail_port)
-        );
-        assert!(http(&p.host).ends_with(&format!("{i}/{}/80/{}", versions[i], p.mail_port)));
+        for host in [&p.host, &p.aliases[0], &format!("store.{}", p.host)] {
+            let response = https_request(host, 443, Path::new(&ca));
+            assert!(
+                response.status.success(),
+                "{host} {}",
+                String::from_utf8_lossy(&response.stderr)
+            );
+            assert_eq!(
+                String::from_utf8(response.stdout).unwrap(),
+                format!("{i}/{}/443/{}", versions[i], p.mail_port)
+            );
+            assert!(http(host).ends_with(&format!("{i}/{}/80/{}", versions[i], p.mail_port)));
+        }
     }
     w.select(sites[0].id.clone()).unwrap();
     // Switching PHP on a background site should keep both DBs and the
@@ -144,6 +148,9 @@ fn two_sites_share_standard_ports_with_independent_php_and_databases() {
     assert_eq!(w.snapshot().selected, sites[0].id);
     assert_eq!(w.snapshot().running_projects.len(), 1);
     assert!(http(&sites[1].host).starts_with("HTTP/1.1 404"));
+    assert!(http("preview1.localhost").starts_with("HTTP/1.1 404"));
+    assert!(http("store.site1.localhost").starts_with("HTTP/1.1 404"));
+    assert!(http("store.site0.localhost").contains(&versions[0]));
     assert!(http(&sites[0].host).contains(&versions[0]));
     assert_eq!(w.credentials(ServiceId::Mysql).unwrap().port, db1);
     w.control_project(&sites[1].id, Action::Start, Some(ServiceId::Php), None)

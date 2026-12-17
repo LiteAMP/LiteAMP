@@ -13,14 +13,26 @@
   } from './api'
   import {
     copy,
+    domainIssue,
     errorText,
     invalidAddress,
     localDomain,
     missingRuntimes,
+    normalizeAliases,
     phpLabel,
+    projectPhp,
     siteUrl,
     templateNames,
+    type AddressSection,
   } from './workspace'
+  import {
+    phpCompatibility,
+    phpRange,
+    releaseLabel,
+    selectedRelease,
+    type TemplateRelease,
+    type VersionCheck,
+  } from './templateVersions'
   import Icon from './Icon.svelte'
   import PhpPicker from './PhpPicker.svelte'
   import DatabasePorts from './DatabasePorts.svelte'
@@ -29,6 +41,8 @@
   let {
     template,
     catalog,
+    check,
+    refreshVersions,
     snapshot,
     project,
     creating,
@@ -41,6 +55,8 @@
   }: {
     template: TemplateId
     catalog: TemplateCatalog
+    check?: VersionCheck
+    refreshVersions: (force?: boolean) => void
     snapshot: Snapshot
     project: Project
     creating: boolean
@@ -54,12 +70,20 @@
 
   const cms = $derived(template !== 'php')
   const name = $derived(templateNames[template])
-  const entry = $derived(catalog.templates.find((item) => item.id === template))
+  const releases = $derived(catalog.templates.filter((item) => item.id === template))
+  const status = $derived(template === 'php' ? undefined : catalog[template])
+  const checked = $derived(status?.checkedAt ? new Date(status.checkedAt * 1000) : undefined)
+  const fresh = $derived(!status?.stale && !check?.error)
+  let selected = $state.raw<TemplateRelease>()
+  const entry = $derived(selectedRelease(releases, selected))
+  const version = $derived(entry?.version ?? '')
   let draft = $state<Project>(untrack(() => ({ ...project, mysql: cms, postgresql: false, mail: true })))
   let parent = $state(untrack(() => catalog.parent))
   let customFolder = $state<string>()
   let automatic = $state(true)
   let addressOpen = $state(false)
+  let section = $state<AddressSection>('address')
+  let validateAddress = $state(false)
   let account = $state(false)
   let admin = $state('')
   let email = $state('admin@example.test')
@@ -75,12 +99,19 @@
   const slug = $derived(localDomain(draft.name).split('.')[0])
   const folder = $derived(customFolder ?? slug)
   const host = $derived((automatic ? localDomain(draft.name) : draft.host).toLowerCase().trim())
-  const url = $derived(siteUrl({ ...draft, host }))
+  const site = $derived({ ...draft, host, aliases: normalizeAliases(draft.aliases) })
+  const addressError = $derived(validateAddress ? invalidAddress(site, snapshot) : '')
+  const url = $derived(siteUrl(site))
   const separator = $derived(snapshot.platform === 'windows' ? '\\' : '/')
   const destination = $derived(parent.trim().replace(/[\\/]+$/, '') + separator + folder)
   // The picker also accepts a trusted custom build outside the installed list.
   const missing = $derived(missingRuntimes(draft, snapshot).filter((runtime) => runtime !== 'PHP'))
-  const blocked = $derived(disabled || choosing || missing.length > 0 || !entry)
+  const compatibility = $derived(
+    cms && entry ? phpCompatibility(entry, projectPhp(draft, snapshot)?.version) : undefined,
+  )
+  const blocked = $derived(
+    disabled || choosing || missing.length > 0 || !entry || compatibility === 'incompatible',
+  )
   const phaseLabels = {
     download: 'Downloading the release',
     verify: 'Verifying the download',
@@ -92,6 +123,7 @@
   const cancellable = $derived(transfer && transfer.phase !== 'configure' && transfer.phase !== 'start')
 
   onMount(() => {
+    if (cms) refreshVersions()
     const listener = subscribeTemplate((event) => {
       if (creating) transfer = event
     }).catch(() => undefined)
@@ -101,11 +133,23 @@
     }
   })
 
+  // Follow the newest release until the user starts editing. A check can
+  // finish even while the administrator form is open.
+  function keepVersion() {
+    selected ??= entry
+  }
+
+  function chooseVersion(next: string) {
+    selected = releases.find((release) => release.version === next) ?? entry
+    clearError()
+  }
+
   function size(bytes: number) {
     return (bytes / 1e6).toFixed(1) + ' MB'
   }
 
   async function browse() {
+    keepVersion()
     choosing = true
     failure = ''
     try {
@@ -141,6 +185,7 @@
   }
 
   async function step(toAccount: boolean) {
+    keepVersion()
     clearError()
     failure = ''
     reveal = false
@@ -172,9 +217,8 @@
     failure = ''
     const projectName = draft.name.trim()
     const next = {
-      ...draft,
+      ...site,
       name: projectName,
-      host,
       root: '',
       id: '',
       mysql: cms,
@@ -191,8 +235,12 @@
     } else if (/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(folder)) {
       failure = 'That folder name is reserved. Choose another name.'
     } else {
-      failure = invalidAddress(next, snapshot)
-      if (failure) addressOpen = true
+      validateAddress = true
+      if (addressError) {
+        section = domainIssue(site, snapshot)?.section ?? 'address'
+        addressOpen = true
+        return
+      }
     }
     if (failure) return
     if (cms && !account) {
@@ -224,6 +272,7 @@
     reveal = false
     const request = {
       template,
+      version,
       project: next,
       parent: parent.trim(),
       folder,
@@ -269,25 +318,56 @@
     {/if}
   </div>
 {:else}
-  <form class="wizard" onsubmit={submit} autocomplete="off">
+  <form class="wizard" oninput={keepVersion} onsubmit={submit} autocomplete="off">
     <div class="wizard-fields stack" bind:this={fields}>
-      <div class="between">
-        <h3>{account ? 'Administrator account' : cms ? name + ' site' : 'New PHP project'}</h3>
-        {#if cms}<span class="meta">Step {account ? '2' : '1'} of 2</span>{/if}
-      </div>
-      {#if !entry}
-        <div class="field-error" role="alert">
-          This template is unavailable. Choose another project type.
+      <div class="between heading">
+        <div class="row">
+          <h3>{account ? 'Administrator account' : cms ? name + ' site' : 'New PHP project'}</h3>
+          {#if cms}<span class="meta">Step {account ? '2' : '1'} of 2</span>{/if}
         </div>
-      {:else if missing.length}
+        {#if cms && !account}
+          <div class="row check">
+            <small role="status" class:note={!!check?.error} title={check?.error || checked?.toLocaleString()}>
+              {#if check?.checking}
+                Checking versions…
+              {:else if check?.error}
+                Check failed · {checked ? 'Saved list' : 'Built-in list'}
+              {:else if checked}
+                Checked {checked.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}
+              {:else}
+                Built-in versions
+              {/if}
+            </small>
+            <button
+              type="button"
+              class="text-btn"
+              aria-label={check?.error ? 'Retry version check' : 'Refresh ' + name + ' versions'}
+              title={'Check for new ' + name + ' versions'}
+              onclick={() => refreshVersions(true)}
+              disabled={disabled || choosing || check?.checking}
+            >
+              <Icon name="refresh-cw" size="sm" />{check?.error ? 'Retry' : 'Refresh'}
+            </button>
+          </div>
+        {/if}
+      </div>
+      {#if missing.length}
         <div class="alert">
           <p class="grow">Set up {new Intl.ListFormat('en').format(missing)} before creating this site.</p>
           <button type="button" class="btn" onclick={settings}>Set up runtimes</button>
+        </div>
+      {/if}
+      {#if !entry}
+        <div class="field-error" role="alert">
+          This template is unavailable. Choose another project type.
         </div>
       {:else if account}
         <div class="box summary">
           <strong class="break">{draft.name}</strong>
           <span class="meta break">{url} · {name} {entry.version} · {phpLabel(draft, snapshot)} · MySQL</span>
+          {#if compatibility === 'incompatible'}
+            <small class="note" role="alert">Go back to select {phpRange(entry)} for this site.</small>
+          {/if}
         </div>
         <div class="identity">
           <label class="field"
@@ -367,14 +447,38 @@
           emails.
         </small>
       {:else}
-        <p class="meta description">
-          {#if cms}
-            LiteAMP downloads {name}
-            {entry.version} ({size(entry.size)}) and sets up a private MySQL database.
-          {:else}
-            Start with a plain PHP page. No database or external download required.
-          {/if}
-        </p>
+        {#if cms}
+          <div class="identity versions" onfocusin={keepVersion}>
+            <div class="field">
+              <label for="cms-version">{name} version</label>
+              <select
+                id="cms-version"
+                aria-describedby="release-info"
+                value={version}
+                disabled={disabled || choosing}
+                onchange={(e) => chooseVersion(e.currentTarget.value)}
+                required
+              >
+                {#each releases as release (release.version)}
+                  <option value={release.version}>{releaseLabel(release, releases[0], fresh)}</option>
+                {/each}
+                {#if !releases.includes(entry)}
+                  <option value={version}>{version} · Selected earlier</option>
+                {/if}
+              </select>
+            </div>
+            <PhpPicker bind:draft bind:choosing {snapshot} {disabled} release={entry} {compatibility} required />
+          </div>
+          <small class="description release" id="release-info" role="status">
+            <span class="row"><Icon name="download" size="sm" />{size(entry.size)}</span>
+            <span class="row"><Icon name="database" size="sm" />Private MySQL database</span>
+            {#if compatibility !== 'incompatible'}
+              <span class="row"><Icon name="code-xml" size="sm" />{phpRange(entry)}</span>
+            {/if}
+          </small>
+        {:else}
+          <p class="meta description">Start with a plain PHP page. No database or external download required.</p>
+        {/if}
         <div class="identity">
           <label class="field"
             >{cms ? 'Site name' : 'Project name'}
@@ -409,12 +513,12 @@
             </button>
           </div>
           {#if folder && parent.trim()}<code class="destination break">{destination}</code>{/if}
-          <small
-            >The parent must exist. LiteAMP creates a new folder and won’t overwrite an existing one.</small
-          >
+          <small>Choose an existing folder. LiteAMP creates a new subfolder for the project.</small>
         </div>
-        <PhpPicker bind:draft bind:choosing {snapshot} {disabled} {template} required />
-        <ProjectAddress {project} bind:draft bind:automatic {snapshot} {disabled} bind:open={addressOpen}>
+        {#if !cms}
+          <PhpPicker bind:draft bind:choosing {snapshot} {disabled} required />
+        {/if}
+        <ProjectAddress {project} bind:draft bind:automatic bind:section {snapshot} {disabled} bind:open={addressOpen}>
           {#if cms}
             <DatabasePorts bind:draft {project} {snapshot} {disabled} expanded />
           {/if}
@@ -436,8 +540,8 @@
       {/if}
     </div>
     <div class="footer">
-      {#if error || failure}
-        <div class="field-error break" role="alert">{failure || error}</div>
+      {#if error || failure || addressError}
+        <div class="field-error break" role="alert">{failure || addressError || error}</div>
       {/if}
       <div class="dialog-bottom">
         {#if account}
@@ -482,9 +586,25 @@
   .footer .back {
     margin-right: auto;
   }
+  .heading {
+    flex-wrap: wrap;
+  }
+  .check button {
+    gap: 5px;
+    font-size: 0.83rem;
+  }
   .description {
     margin-top: -9px;
     font-size: 0.84rem;
+  }
+  .release {
+    display: flex;
+    gap: 5px 18px;
+    flex-wrap: wrap;
+    margin-top: -5px;
+  }
+  .release .row {
+    gap: 6px;
   }
   .destination {
     color: var(--accent-ink);
@@ -493,9 +613,12 @@
   }
   .identity {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 12px;
     align-items: end;
+  }
+  .versions {
+    align-items: start;
   }
   .summary {
     display: grid;

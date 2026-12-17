@@ -1,13 +1,15 @@
 <script lang="ts">
   import type { Snippet } from 'svelte'
   import type { Project, Snapshot } from './api'
-  import { localDomain, siteUrl, suggestedPorts } from './workspace'
+  import { localDomain, siteUrl, suggestedPorts, type AddressSection } from './workspace'
   import Icon from './Icon.svelte'
+  import ProjectAliases from './ProjectAliases.svelte'
 
   let {
     draft = $bindable(),
     automatic = $bindable(),
     open = $bindable(),
+    section = $bindable(),
     children,
     project,
     snapshot,
@@ -16,6 +18,7 @@
     draft: Project
     automatic: boolean
     open: boolean
+    section: AddressSection
     children?: Snippet
     project: Project
     snapshot: Snapshot
@@ -26,20 +29,81 @@
   const preview = $derived(siteUrl({ ...draft, host }))
   const standard = $derived(draft.port === 80 && draft.https && draft.httpsPort === 443)
   const available = $derived(suggestedPorts(snapshot, project.id))
+  const panels = [
+    ['address', 'Address'],
+    ['aliases', 'Aliases & wildcard'],
+    ['rewrites', 'URL rewrites'],
+  ] as const
+  const modes = $derived([
+    [
+      'inherit',
+      'Workspace default',
+      snapshot.settings.apacheOptions.frontController
+        ? 'Follow Apache settings. Route missing URLs to index.php when it exists.'
+        : 'Follow Apache settings. Serve existing files only.',
+    ],
+    ['frontController', 'Route to index.php', 'Send missing URLs to the required index.php in the document root.'],
+    ['filesOnly', 'Existing files only', 'Return 404 for missing files. Useful for static sites.'],
+    [
+      'htaccess',
+      'Use .htaccess',
+      'For trusted sites only. Allow Apache rewrites, headers and symbolic links without the index.php fallback.',
+    ],
+  ] as const)
+
+  let details: HTMLDetailsElement
+  $effect(() => {
+    if (open && section) details.scrollIntoView({ block: 'nearest' })
+  })
 </script>
 
-<details bind:open>
+<details bind:open bind:this={details}>
   <summary>
     <div class="row">
       <Icon name={draft.https ? 'lock-keyhole' : 'globe'} size="sm" />
       <div class="grow">
         <span class="ell" title={preview}>{preview}</span>
-        <small>Domain, ports &amp; HTTPS</small>
+        <small>Domain, ports &amp; HTTPS · Aliases &amp; rewrites</small>
       </div>
       <Icon name={open ? 'chevron-down' : 'chevron-right'} size="sm" />
     </div>
   </summary>
   <div class="web-address stack">
+    <div class="tabs row" role="group" aria-label="Site routing">
+      {#each panels as [key, label]}
+        <button type="button" aria-pressed={section === key} onclick={() => (section = key)} {disabled}>
+          {label}
+        </button>
+      {/each}
+    </div>
+    {#if section === 'address'}
+      {@render addressFields()}
+      {@render children?.()}
+    {:else if section === 'aliases'}
+      <ProjectAliases bind:draft {host} {disabled} showAddress={() => (section = 'address')} />
+    {:else}
+      <div class="modes" role="radiogroup" aria-label="URL rewrites">
+        {#each modes as [key, label, help]}
+          <label class="row">
+            <input
+              type="radio"
+              name="rewrite"
+              value={key}
+              aria-label={label}
+              aria-describedby={'rewrite-' + key}
+              checked={(draft.rewrite ?? 'inherit') === key}
+              onchange={() => (draft.rewrite = key)}
+              {disabled}
+            />
+            <span class="grow">{label}<small id={'rewrite-' + key}>{help}</small></span>
+          </label>
+        {/each}
+      </div>
+    {/if}
+  </div>
+</details>
+
+{#snippet addressFields()}
     <div class="field">
       <label for="project-domain">Local domain</label>
       <div class="row">
@@ -128,9 +192,7 @@
         <small class="note">If your system restricts these ports, use {available.port} and {available.httpsPort}.</small>
       {/if}
     </div>
-  </div>
-  {@render children?.()}
-</details>
+{/snippet}
 
 <style>
   details {
@@ -166,6 +228,40 @@
     border-bottom: 1px solid var(--line);
     padding-block: 14px;
     grid-template-columns: minmax(0, 1fr);
+  }
+  .tabs button {
+    font-size: 0.85rem;
+    padding-inline: 5px;
+    align-self: stretch;
+  }
+  .modes {
+    display: grid;
+    gap: 6px;
+  }
+  .modes label {
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--line);
+    font-size: 0.89rem;
+    font-weight: 560;
+    cursor: pointer;
+  }
+  .modes label:has(:checked) {
+    border-color: var(--purple-line);
+    background: var(--tint);
+  }
+  .modes small {
+    display: block;
+    font-weight: 430;
+  }
+  .modes input[type='radio'] {
+    width: 17px;
+    min-height: 0;
+    height: 17px;
+    margin: 0;
+    padding: 0;
+    accent-color: var(--accent);
+    flex: none;
   }
 
   .ports {

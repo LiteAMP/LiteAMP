@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { chooseBinary, type PhpRuntime, type PhpVersion, type Project, type Snapshot, type TemplateId } from './api'
+  import { chooseBinary, type PhpRuntime, type PhpVersion, type Project, type Snapshot } from './api'
+  import { phpCompatibility, phpRange, type TemplateRelease } from './templateVersions'
   import { errorText } from './workspace'
   import Icon from './Icon.svelte'
 
@@ -10,7 +11,8 @@
     disabled,
     focusPhp = false,
     required = false,
-    template,
+    release,
+    compatibility,
   }: {
     draft: Project
     choosing: boolean
@@ -18,11 +20,13 @@
     disabled: boolean
     focusPhp?: boolean
     required?: boolean
-    template?: TemplateId
+    release?: TemplateRelease
+    compatibility?: ReturnType<typeof phpCompatibility>
   } = $props()
 
   const windows = $derived(snapshot.platform === 'windows')
   const binaries = $derived(windows ? (['php'] as const) : (['php', 'fpm'] as const))
+  let picker: HTMLSelectElement
   let custom = $state(false)
   let failure = $state('')
 
@@ -49,6 +53,12 @@
   const fallback = $derived(defaultIndex < 0 && required ? '' : 'default')
   const choice = $derived(!pin ? fallback : custom || pinnedIndex < 0 ? 'custom' : String(pinnedIndex))
   const selected = $derived((pin ? snapshot.phpVersions[pinnedIndex]?.version : defaultVersion) ?? '')
+  const incompatible = $derived(compatibility === 'incompatible')
+  const suggestion = $derived.by(() => {
+    const target = release
+    if (!target || !incompatible) return -1
+    return snapshot.phpVersions.findIndex((build) => phpCompatibility(target, build.version) === 'compatible')
+  })
 
   function select(value: string) {
     custom = value === 'custom'
@@ -80,22 +90,29 @@
   }
 </script>
 
-<div class="field">
+<div class="field" class:paired={!!release}>
   <div class="php-row">
     <label class="row" for="site-php">
-      <img src="/assets/php.svg" alt="" width="29" height="25" />PHP version
+      {#if !release}<img src="/assets/php.svg" alt="" width="29" height="25" />{/if}PHP version
     </label>
     <select
       id="site-php"
+      bind:this={picker}
       data-focus={focusPhp ? '' : undefined}
       value={choice}
       onchange={(event) => select(event.currentTarget.value)}
       title={pin?.php || snapshot.settings.php}
+      aria-invalid={incompatible || undefined}
+      aria-describedby={release ? (incompatible ? 'php-issue' : 'release-info') : undefined}
       disabled={disabled || choosing}
       {required}
     >
       <option value={fallback} disabled={!fallback}>
-        Workspace default{defaultIndex < 0 ? ' · Not set up' : defaultVersion === '—' ? '' : ' · PHP ' + defaultVersion}
+        {#if release && defaultIndex >= 0 && defaultVersion !== '—'}
+          PHP {defaultVersion} · Default
+        {:else}
+          Workspace default{defaultIndex < 0 ? ' · Not set up' : defaultVersion === '—' ? '' : ' · PHP ' + defaultVersion}
+        {/if}
       </option>
       {#if snapshot.phpVersions.length}
         <optgroup label="Pin this project to">
@@ -143,18 +160,38 @@
     </div>
   {:else if !pin && defaultIndex < 0}
     <small class="note">Choose an installed version or set up PHP in Settings → Runtimes.</small>
-  {:else if !pin && windows && snapshot.phpVersions.length === 1 && !legacy(selected)}
+  {:else if !release && !pin && windows && snapshot.phpVersions.length === 1 && !legacy(selected)}
     <small>Install more PHP versions in Settings → Runtimes.</small>
   {/if}
-  {#if legacy(selected)}
-    <small class="note" role="status">
-      {#if template === 'joomla'}
-        The Joomla template requires PHP 8.3 or newer. For Joomla 3, add an existing folder instead.
-      {:else if template === 'wordpress' && !selected.startsWith('7.4')}
-        The WordPress template requires PHP 7.4 or newer.
-      {:else}
-        PHP {selected} no longer receives security fixes. Use only with trusted local sites.
+  {#if release && incompatible}
+    <div class="issue row wrap">
+      <small class="field-error" role="alert" id="php-issue">
+        This release needs {phpRange(release)}.
+        {#if suggestion < 0}Choose another build or set one up in Settings → Runtimes.{/if}
+      </small>
+      {#if suggestion >= 0}
+        <button
+          type="button"
+          class="text-btn"
+          onclick={() => {
+            select(String(suggestion))
+            picker.focus()
+          }}
+          disabled={disabled || choosing}
+          title={snapshot.phpVersions[suggestion].php}
+        >Use PHP {snapshot.phpVersions[suggestion].version}</button>
       {/if}
+    </div>
+  {:else if release && compatibility === 'unknown' && (pin || defaultIndex >= 0)}
+    <small>LiteAMP will check your PHP version before installation.</small>
+  {/if}
+  {#if release?.legacy}
+    <small class="note" role="status">
+      Joomla 3 and PHP 7.4 are out of support. Use only for trusted local tests.
+    </small>
+  {:else if legacy(selected) && !incompatible}
+    <small class="note" role="status">
+      PHP {selected} no longer receives security fixes. Use only with trusted local sites.
     </small>
   {/if}
 </div>
@@ -168,6 +205,26 @@
   }
   .php-row select {
     text-overflow: ellipsis;
+  }
+  .paired {
+    display: contents;
+  }
+  .paired .php-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+  .paired > :not(.php-row) {
+    grid-column: 1 / -1;
+  }
+  .issue {
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .issue small {
+    font-size: 0.83rem;
+  }
+  select[aria-invalid='true'] {
+    border-color: var(--red);
   }
   .custom {
     display: grid;

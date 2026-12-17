@@ -58,6 +58,8 @@ pub struct RunningProject {
 
 #[derive(Serialize)]
 pub struct Snapshot {
+    #[serde(rename = "discoveryRoot")]
+    pub discovery_root: String,
     #[serde(rename = "runningProjects")]
     pub running_projects: Vec<RunningProject>,
     #[serde(rename = "phpVersions")]
@@ -399,6 +401,7 @@ impl Manager {
             })
             .collect();
         Snapshot {
+            discovery_root: self.cfg.discovery_root.clone(),
             projects: self.cfg.projects.clone(),
             selected: p.id.clone(),
             settings: self.cfg.settings.clone(),
@@ -454,7 +457,7 @@ impl Manager {
             Ok(())
         }
     }
-    fn commit(&mut self, cfg: Config) -> Result<(), String> {
+    pub(crate) fn commit(&mut self, cfg: Config) -> Result<(), String> {
         cfg.persist(&self.home)?;
         if self.cfg.selected != cfg.selected {
             self.launch_error = None;
@@ -515,7 +518,7 @@ impl Manager {
         self.record("LiteAMP", "Project selected.");
         Ok(())
     }
-    fn check_root(&self, p: &Project) -> Result<PathBuf, String> {
+    pub(crate) fn check_root(&self, p: &Project) -> Result<PathBuf, String> {
         let root = Path::new(&p.root);
         if !root.is_absolute()
             || !root.is_dir()
@@ -537,7 +540,7 @@ impl Manager {
         self.reconcile();
         let mut cfg = self.cfg.clone();
         p.name = p.name.trim().to_string();
-        p.host = p.host.trim().to_ascii_lowercase();
+        p.normalize_hosts();
         let real = self.check_root(&p)?;
         if cfg.projects.iter().any(|item| {
             item.id != p.id && fs::canonicalize(&item.root).ok().as_ref() == Some(&real)
@@ -593,6 +596,9 @@ impl Manager {
                     || p.port != previous.port
                     || p.root != previous.root
                     || p.host != previous.host
+                    || p.aliases != previous.aliases
+                    || p.wildcard != previous.wildcard
+                    || p.rewrite != previous.rewrite
                     || p.https != previous.https
                     || p.https_port != previous.https_port
                     || p.mail != previous.mail
@@ -725,12 +731,26 @@ impl Manager {
     }
 
     pub fn project_url(&mut self, id: &str) -> Result<String, String> {
+        self.project_host_url(id, None)
+    }
+
+    pub fn project_host_url(
+        &mut self,
+        id: &str,
+        alternate: Option<&str>,
+    ) -> Result<String, String> {
         self.reconcile();
-        let p = self.cfg.project(id)?;
+        let mut p = self.cfg.project(id)?.clone();
         if !self.targets(id).web {
             return Err("Start the web server first.".into());
         }
-        if let Some(setup) = self.project_web_setup(p) {
+        if let Some(name) = alternate {
+            if !p.accepts_alternate(name) {
+                return Err("Choose an alias or a subdomain belonging to this project.".into());
+            }
+            p.host = name.to_owned();
+        }
+        if let Some(setup) = self.project_web_setup(&p) {
             return Err(setup);
         }
         Ok(p.address())
@@ -869,11 +889,7 @@ impl Manager {
         }
         private_dir(&work)?;
         let certificate = if need.web && p.https {
-            Some(crate::tls::issue(
-                &self.home,
-                p.hostname(),
-                &work.join("tls"),
-            )?)
+            Some(crate::tls::issue(&self.home, p, &work.join("tls"))?)
         } else {
             None
         };
@@ -934,6 +950,9 @@ impl Manager {
                             port: p.port,
                             project_id: &p.id,
                             host: p.hostname(),
+                            aliases: &p.aliases,
+                            wildcard: p.wildcard,
+                            rewrite: p.rewrite,
                             tls: certificate.as_ref().map(|files| TlsConfig {
                                 port: p.https_port,
                                 cert: &files.cert,
@@ -953,23 +972,7 @@ impl Manager {
         });
         let web = web?;
         if let Some(server) = &web {
-            let mut parts = server
-                .php_version
-                .split('.')
-                .filter_map(|n| n.parse::<u32>().ok());
-            let version = (
-                parts.next().unwrap_or_default(),
-                parts.next().unwrap_or_default(),
-            );
-            match p.template {
-                Some(crate::TemplateId::Joomla) if version < (8, 3) => {
-                    return Err("The Joomla 6 template requires PHP 8.3 or later. Choose a compatible build in Project settings.".into());
-                }
-                Some(crate::TemplateId::Wordpress) if version < (7, 4) => {
-                    return Err("The WordPress template requires PHP 7.4 or later. Choose a compatible build in Project settings.".into());
-                }
-                _ => {}
-            }
+            templates::check_runtime(p, &server.php_version)?;
         }
         let mysql = mysql.map_err(|e| format!("MySQL failed to start. {e}"))?;
         let pg = pg.map_err(|e| format!("PostgreSQL failed to start. {e}"))?;

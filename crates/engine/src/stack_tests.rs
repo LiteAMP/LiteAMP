@@ -93,6 +93,122 @@ fn require_runtimes(extra: &[&str]) {
     }
 }
 
+#[test]
+#[ignore = "requires Apache with mod_rewrite, mod_headers and PHP"]
+fn live_project_rewrites() {
+    use crate::RewriteMode;
+    use std::fs;
+    require_runtimes(&[]);
+    let temp = tempfile::tempdir().unwrap();
+    let mut manager = Manager::open(temp.path().join("workspace")).unwrap();
+    let mut site = manager.cfg.current().clone();
+    let root = Path::new(&site.root);
+    fs::write(
+        root.join("index.php"),
+        "<?php echo 'index:', $_SERVER['REQUEST_URI'];",
+    )
+    .unwrap();
+    fs::write(root.join("logo.txt"), "asset").unwrap();
+    fs::write(root.join("configuration.php"), "private-value").unwrap();
+    fs::write(
+        root.join(".htaccess"),
+        r#"
+Options +FollowSymLinks
+Options -Indexes
+<IfModule mod_headers.c>
+  Header always set X-LiteAMP-Route "cms"
+</IfModule>
+<FilesMatch "\.svg$">
+  Header set X-Content-Type-Options nosniff
+</FilesMatch>
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+  RewriteBase /
+  RewriteCond %{REQUEST_FILENAME} !-f
+  RewriteCond %{REQUEST_FILENAME} !-d
+  RewriteRule ^blog/(.+)$ index.php [L]
+</IfModule>
+"#,
+    )
+    .unwrap();
+    let fetch = |path: &str| {
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, site.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        write!(
+            stream,
+            "GET /{path} HTTP/1.0\r\nHost: preview.localhost:{}\r\nConnection: close\r\n\r\n",
+            site.port
+        )
+        .unwrap();
+        let mut s = String::new();
+        stream.read_to_string(&mut s).unwrap();
+        s
+    };
+    site.aliases = vec!["preview.localhost".into()];
+    site.wildcard = true;
+    for mode in [
+        RewriteMode::Htaccess,
+        RewriteMode::FilesOnly,
+        RewriteMode::FrontController,
+    ] {
+        site.rewrite = mode;
+        manager.save_project(site.clone()).unwrap();
+        manager.control(Action::Start, None, None).unwrap();
+        let request = fetch("blog/news?q=1");
+        let log = manager
+            .home
+            .join("projects")
+            .join(&site.id)
+            .join("web/error.log");
+        assert!(
+            request.contains(if mode == RewriteMode::FilesOnly {
+                " 404 "
+            } else {
+                "index:/blog/news?q=1"
+            }),
+            "{mode:?} {request} {:?}",
+            fs::read_to_string(log)
+        );
+        assert_eq!(
+            request.contains("X-LiteAMP-Route: cms"),
+            mode == RewriteMode::Htaccess
+        );
+        assert_eq!(
+            fetch("missing").contains(" 404 "),
+            mode != RewriteMode::FrontController
+        );
+        assert!(fetch("logo.txt").ends_with("asset"));
+        assert!(fetch("configuration.php").contains(" 403 "));
+        assert!(fetch(".htaccess").contains(" 403 "));
+        assert!(manager
+            .project_host_url(&site.id, Some("preview.localhost"))
+            .unwrap()
+            .starts_with("http://preview.localhost:"));
+        assert!(manager
+            .project_host_url(&site.id, Some("other.localhost"))
+            .is_err());
+        assert!(manager
+            .project_host_url(&site.id, Some("red.welcome.localhost"))
+            .is_ok());
+        // Exercise Joomla's own routing rules when a local distribution is
+        // available. Only the scratch site gets a new .htaccess file.
+        if mode == RewriteMode::Htaccess {
+            if let Some(rules) = std::env::var_os("LITEAMP_JOOMLA_HTACCESS") {
+                fs::create_dir(root.join("api")).unwrap();
+                fs::write(root.join("api/index.php"), "<?php echo 'api-route';").unwrap();
+                fs::write(root.join(".htaccess"), fs::read(rules).unwrap()).unwrap();
+                let article = fetch("news/beta");
+                assert!(article.ends_with("index:/news/beta"), "{article}");
+                assert!(fetch("api/v1/content").ends_with("api-route"));
+                assert!(fetch("configuration.php").contains(" 403 "));
+            }
+        }
+        manager.stop_all().unwrap();
+    }
+}
+
 #[cfg(unix)]
 #[test]
 #[ignore = "requires Apache, matching PHP CLI and FPM, dynamic calendar.so and xdebug.so"]

@@ -41,6 +41,9 @@ export type Project = {
   root: string
   port: number
   host: string
+  aliases?: string[]
+  wildcard?: boolean
+  rewrite?: 'inherit' | 'frontController' | 'filesOnly' | 'htaccess'
   https: boolean
   httpsPort: number
   mail: boolean
@@ -49,12 +52,23 @@ export type Project = {
   postgresql: boolean
   pinned: boolean
 }
+export type TemplateStatus = { checkedAt: number | null; stale: boolean }
 export type TemplateCatalog = {
   parent: string
-  templates: { id: TemplateId; version: string; size: number }[]
+  wordpress: TemplateStatus
+  joomla: TemplateStatus
+  templates: {
+    id: TemplateId
+    version: string
+    size: number
+    minPhp: string
+    maxPhp: string | null
+    legacy: boolean
+  }[]
 }
 export type CreateTemplate = {
   template: TemplateId
+  version: string
   parent: string
   folder: string
   project: Project
@@ -68,6 +82,8 @@ export type TemplateProgress = {
   total: number
 }
 export const templateCatalog = () => invoke<TemplateCatalog>('template_catalog')
+export const refreshTemplateCatalog = (template: TemplateId, force: boolean) =>
+  invoke<TemplateCatalog>('refresh_template_catalog', { template, force })
 export const chooseParent = () => invoke<string | null>('choose_parent')
 export const createTemplate = (request: CreateTemplate) =>
   invoke<Snapshot>('create_template', { request })
@@ -149,6 +165,7 @@ export type Service = {
   issue: string | null
 }
 export type Snapshot = {
+  discoveryRoot: string
   runningProjects: RunningProject[]
   phpVersions: PhpVersion[]
   launch: LaunchPreferences
@@ -199,6 +216,15 @@ export const cancelInstall = () => invoke<void>('cancel_install')
 
 export const snapshot = () => invoke<Snapshot>('snapshot')
 export const saveProject = (project: Project) => invoke<Snapshot>('save_project', { project })
+export type Discovery = {
+  root: string
+  candidates: { project: Project; kind: string }[]
+  truncated: boolean
+}
+export const discoverProjects = () => invoke<Discovery>('discover_projects')
+export const chooseDiscoveryRoot = () => invoke<Discovery | null>('choose_discovery_root')
+export const disableDiscovery = () => invoke<Snapshot>('disable_discovery')
+export const importProjects = (projects: Project[]) => invoke<Snapshot>('import_projects', { projects })
 export const removeProject = (id: string) => invoke<Snapshot>('remove_project', { id })
 export const selectProject = (id: string) => invoke<Snapshot>('select_project', { id })
 export const saveSettings = (settings: Settings) => invoke<Snapshot>('save_settings', { settings })
@@ -207,7 +233,7 @@ export const control = (action: 'start' | 'stop' | 'restart', service?: ServiceI
 export const stopAll = () => invoke<Snapshot>('stop_all')
 export const chooseRoot = () => invoke<string | null>('choose_root')
 export const chooseBinary = () => invoke<string | null>('choose_binary')
-export const openSite = (projectId?: string) => invoke<void>('open_site', { projectId })
+export const openSite = (projectId?: string, host?: string) => invoke<void>('open_site', { projectId, host })
 export type SecurityInfo = {
   trusted: boolean
   fingerprint: string

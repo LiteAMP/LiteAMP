@@ -85,6 +85,7 @@
   const running = $derived(activeCount > 0)
   const current = $derived(workspace?.projects.find((p) => p.id === workspace?.selected))
   let page = $state<Page>('Overview')
+  let discoveryOpen = $state(false)
   let composerModule = $state.raw<Promise<typeof import('./Composer.svelte')>>()
   let composerBusy = $state(false)
   $effect(() => {
@@ -277,8 +278,23 @@
     }
   }
 
-  function openSite(project: Project) {
-    void request(() => api.openSite(project.id))
+  function openSite(project: Project, host?: string) {
+    void request(() => api.openSite(project.id, host))
+  }
+
+  async function saveDiscovery(sites: Project[] | null) {
+    let saved = false
+    await update(
+      sites ? 'Adding projects' : 'Turning off discovery',
+      sites ? () => api.importProjects(sites) : api.disableDiscovery,
+      () => {
+        saved = true
+        notify(sites
+          ? `Added ${sites.length} ${sites.length === 1 ? 'project' : 'projects'}. Services are stopped.`
+          : 'Project discovery turned off')
+      },
+    )
+    return saved
   }
   function editPhp(project: Project) {
     show({ kind: 'edit', project, focusPhp: true })
@@ -536,7 +552,7 @@
       ...(workspace?.projects ?? []).map((project) => ({
         label: project.name,
         type: 'Project',
-        address: siteUrl(project),
+        address: [siteUrl(project), ...(project.aliases ?? [])].join(' '),
         icon: 'folder',
         run: () => select(project),
       })),
@@ -565,6 +581,16 @@
           } else go('Settings', target)
         },
       })),
+      {
+        label: 'Discover projects',
+        type: 'Projects',
+        address: 'scan folder import automatic discovery find sites',
+        icon: 'folder-plus',
+        run: () => {
+          discoveryOpen = true
+          go('Projects')
+        },
+      },
       {
         label: 'About LiteAMP',
         type: 'App',
@@ -825,6 +851,8 @@
         <Projects
           snapshot={data}
           {pending}
+          bind:discoveryOpen
+          {saveDiscovery}
           {openSite}
           {select}
           {pin}

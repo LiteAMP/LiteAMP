@@ -1,15 +1,19 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  domainIssue,
   invalidAddress,
   missingRuntimes,
   newProject,
+  normalizeAliases,
   phpLabel,
   portConflict,
   projectPorts,
   projectStatus,
+  routingChanged,
   suggestedDatabasePorts,
   suggestedPorts,
+  supportsWildcard,
 } from '../src/workspace.ts'
 
 const current = { php: '/bin/php8.5', fpm: '/sbin/php-fpm8.5' }
@@ -119,6 +123,86 @@ test('only named sites can share 80 and 443, other active ports are exclusive', 
   assert.equal(invalidAddress(second, snapshot), '')
   snapshot.runningProjects = []
   assert.equal(invalidAddress({ ...second, mysqlPort: null }, snapshot), '')
+})
+
+test('aliases are optional, local and unique even after cleaning the editor rows', () => {
+  const snapshot = workspace()
+  const site = add(snapshot, 'shop')
+  const aliases = normalizeAliases([' Preview.Localhost ', '', '  ', 'blog.preview.localhost'])
+  assert.deepEqual(aliases, ['preview.localhost', 'blog.preview.localhost'])
+  assert.equal(invalidAddress({ ...site, aliases, host: 'shop.test' }, snapshot), '')
+  assert.match(invalidAddress({ ...site, aliases, host: '' }, snapshot), /Enter a local domain/)
+  for (const name of [
+    'shop.test', 'localhost', 'foo.localhost.example', 'https://foo.localhost', 'foo.localhost:80',
+    '*.foo.localhost', 'foo..localhost', 'foo-.localhost', '-bad.localhost', 'a'.repeat(64) + '.localhost',
+  ]) {
+    const problem = domainIssue({ ...site, aliases: [name] }, snapshot)
+    assert.equal(problem?.section, 'aliases', name)
+    assert.match(problem?.message, /\.localhost alias/)
+  }
+  const duplicates = normalizeAliases([' shop-preview.localhost ', 'SHOP-PREVIEW.localhost'])
+  assert.match(invalidAddress({ ...site, aliases: duplicates }, snapshot), /already/)
+  assert.match(invalidAddress({ ...site, aliases: [site.host] }, snapshot), /already/)
+  const eight = Array.from({ length: 8 }, (_, i) => 'preview-' + i + '.localhost')
+  assert.equal(invalidAddress({ ...site, aliases: eight }, snapshot), '')
+  assert.match(invalidAddress({ ...site, aliases: [...eight, 'extra.localhost'] }, snapshot), /up to 8/)
+})
+
+test('one-label wildcards reserve the primary domain only and require room for the prefix', () => {
+  const snapshot = workspace()
+  const site = add(snapshot, 'shop')
+  const root = 'a'.repeat(63) + '.'
+  const longest = root.repeat(3) + 'a'.repeat(49) + '.localhost'
+  assert.equal(longest.length, 251)
+  assert.equal(supportsWildcard(longest), true)
+  assert.equal(supportsWildcard('a.' + longest), false)
+  for (const host of ['', 'shop.test', '127.0.0.1', '*.shop.localhost', 'a.' + longest]) {
+    assert.ok(invalidAddress({ ...site, wildcard: true, host }, snapshot))
+  }
+  site.wildcard = true
+  site.aliases = ['store.localhost']
+  assert.match(invalidAddress({ ...site, aliases: ['us.shop.localhost'] }, snapshot), /already covers/)
+  const second = add(snapshot, 'beta')
+  for (const host of ['us.store.localhost', 'preview.us.shop.localhost', 'myshop.localhost']) {
+    assert.equal(invalidAddress({ ...second, host }, snapshot), '')
+  }
+})
+
+test('name conflicts cover stopped projects and different ports in either direction', () => {
+  const snapshot = workspace()
+  const site = add(snapshot, 'alpha')
+  site.aliases = ['store.localhost']
+  site.wildcard = true
+  const second = add(snapshot, 'beta')
+  assert.notEqual(site.port, second.port)
+  for (const host of [site.host, site.aliases[0], 'preview.alpha.localhost']) {
+    const primary = { ...second, host }
+    const alias = { ...second, aliases: [host] }
+    assert.equal(domainIssue(primary, snapshot)?.section, 'address')
+    assert.equal(domainIssue(alias, snapshot)?.section, 'aliases')
+    assert.match(invalidAddress(primary, snapshot), /alpha/)
+    assert.match(invalidAddress(alias, snapshot), /alpha/)
+  }
+  assert.equal(invalidAddress(site, snapshot), '')
+  site.aliases.push('us.beta.localhost')
+  assert.match(invalidAddress({ ...second, wildcard: true }, snapshot), /us\.beta\.localhost/)
+  assert.match(invalidAddress({ ...second, host: site.host, wildcard: true }, snapshot), /alpha/)
+})
+
+test('web configuration edits require stopping only when effective routing changes', () => {
+  const site = add(workspace(), 'alpha')
+  assert.equal(routingChanged(site, { ...site, aliases: [], wildcard: false, rewrite: 'inherit' }), false)
+  assert.equal(routingChanged(site, { ...site, phpRuntime: legacy }), false)
+  const aliases = ['demo.localhost']
+  assert.equal(routingChanged({ ...site, aliases }, { ...site, aliases: [...aliases] }), false)
+  assert.equal(routingChanged({ ...site, aliases }, { ...site, aliases: ['demo-2.localhost'] }), true)
+  for (const edit of [
+    { host: 'example.localhost' }, { aliases }, { wildcard: true },
+    { rewrite: 'frontController' }, { rewrite: 'filesOnly' }, { rewrite: 'htaccess' },
+  ]) {
+    assert.equal(routingChanged(site, { ...site, ...edit }), true)
+    assert.equal(routingChanged({ ...site, ...edit }, site), true)
+  }
 })
 
 test('each row keeps its own state and busy indicators while switching', () => {

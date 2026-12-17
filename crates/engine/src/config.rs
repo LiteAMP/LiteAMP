@@ -36,6 +36,16 @@ impl PhpRuntime {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum RewriteMode {
+    #[default]
+    Inherit,
+    FrontController,
+    FilesOnly,
+    Htaccess,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Project {
     #[serde(
@@ -67,6 +77,12 @@ pub struct Project {
     #[serde(default)]
     pub host: String,
     #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub wildcard: bool,
+    #[serde(default)]
+    pub rewrite: RewriteMode,
+    #[serde(default)]
     pub https: bool,
     #[serde(default = "https_port", rename = "httpsPort")]
     pub https_port: u16,
@@ -86,6 +102,56 @@ fn mail_port() -> u16 {
 }
 
 impl Project {
+    pub(crate) fn normalize_hosts(&mut self) {
+        self.host = self.host.trim().to_ascii_lowercase();
+        for name in &mut self.aliases {
+            *name = name.trim().to_ascii_lowercase();
+        }
+    }
+
+    fn exact_hosts(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.host.as_str())
+            .filter(|name| !name.is_empty())
+            .chain(self.aliases.iter().map(String::as_str))
+    }
+
+    fn covers_subdomain(&self, name: &str) -> bool {
+        self.wildcard
+            && name
+                .split_once('.')
+                .is_some_and(|(_, suffix)| suffix == self.host)
+    }
+
+    pub(crate) fn accepts_alternate(&self, name: &str) -> bool {
+        valid_domain(name)
+            && (self.aliases.iter().any(|alias| name == alias) || self.covers_subdomain(name))
+    }
+
+    // The hosts file and browser cookies are shared across ports. Reserve
+    // names for stopped projects too, including one DNS label per wildcard.
+    pub(crate) fn check_hosts(&self, others: &[Project]) -> Result<(), String> {
+        crate::router::validate_hosts(self.hostname(), &self.aliases, self.wildcard)?;
+        if !self.host.is_empty() && !valid_domain(&self.host) {
+            return Err("Use a local domain such as shop.localhost or shop.test.".into());
+        }
+        for other in others {
+            if let Some(name) = self
+                .exact_hosts()
+                .find(|name| {
+                    other.exact_hosts().any(|other_name| other_name == *name)
+                        || other.covers_subdomain(name)
+                })
+                .or_else(|| other.exact_hosts().find(|name| self.covers_subdomain(name)))
+            {
+                return Err(format!(
+                    "{name} overlaps a domain used by {}. Choose a unique local domain.",
+                    other.name
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Never write resolved paths back to the workspace default. Unpinned
     /// projects follow updates, while explicit pins keep their exact build.
     pub(crate) fn settings(&self, defaults: &Settings) -> Settings {
@@ -184,6 +250,12 @@ pub struct LaunchPreferences {
 pub(crate) struct Config {
     #[serde(
         default,
+        rename = "discoveryRoot",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub discovery_root: String,
+    #[serde(
+        default,
         rename = "phpExtensions",
         skip_serializing_if = "std::collections::BTreeMap::is_empty"
     )]
@@ -271,6 +343,9 @@ impl Config {
             root: portable_path(&root),
             port,
             host: "welcome.localhost".into(),
+            aliases: vec![],
+            wildcard: false,
+            rewrite: RewriteMode::default(),
             https: false,
             https_port: https_port(),
             mail: false,
@@ -280,6 +355,7 @@ impl Config {
             pinned: true,
         };
         let cfg = Self {
+            discovery_root: String::new(),
             php_extensions: Default::default(),
             selected,
             projects: vec![project],
@@ -329,9 +405,8 @@ impl Config {
                 return Err("Invalid or duplicate project ID.".into());
             }
         }
-        let mut hosts = std::collections::HashSet::new();
         let mut names = std::collections::HashSet::new();
-        for p in &self.projects {
+        for (index, p) in self.projects.iter().enumerate() {
             if p.name.trim().is_empty()
                 || p.name.chars().count() > 90
                 || p.name.chars().any(char::is_control)
@@ -341,9 +416,7 @@ impl Config {
             if !names.insert(p.name.to_lowercase()) {
                 return Err(format!("A project named {} already exists.", p.name));
             }
-            if !p.host.is_empty() && (!valid_domain(&p.host) || !hosts.insert(&p.host)) {
-                return Err("Choose a unique local hostname such as shop.localhost or shop.test, without a protocol or port.".into());
-            }
+            p.check_hosts(&self.projects[..index])?;
             if p.port != 80 && p.port < 1024 {
                 return Err("Use port 80 or a port above 1023 for HTTP.".into());
             }

@@ -23,40 +23,40 @@ pub enum TemplateId {
 }
 use TemplateId::*;
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Template {
     id: TemplateId,
-    version: &'static str,
+    version: String,
     size: u64,
+    min_php: String,
+    // Inclusive major.minor branch, regardless of patch level.
+    max_php: Option<&'static str>,
+    legacy: bool,
     #[serde(skip)]
-    url: &'static str,
-    #[serde(skip)]
-    hash: &'static str,
+    hash: String,
 }
 
-// Keep sources and verification data compiled together. Never execute code
-// supplied by the webview or a remote catalog. Each pin has a real install test.
-const BUILTINS:[Template;3]=[
-    Template{id:Wordpress,version:"7.2",size:44133768,
-        url:"https://downloads.wordpress.org/release/wordpress-7.2.zip",
-        hash:"1c2cc8b25bf47aedc0bf5efcdd3188280cadab326ef40f2f90f84940517889a7"},
-    Template{id:Joomla,version:"6.2.2",size:35460815,
-        url:"https://github.com/joomla/joomla-cms/releases/download/6.2.2/Joomla_6.2.2-Stable-Full_Package.zip",
-        hash:"1866010a481cd5c089ab14c839849dcc345427343f0b372ad402a92a23ef6263"},
-    Template{id:Php,version:"",size:0,url:"",hash:""}
-];
+mod catalog;
+mod joomla;
+mod updates;
+mod wordpress;
+use catalog::BUILTINS;
+use updates::{archive_url, metadata, version_parts, Release};
+pub use updates::{refresh_template_catalog, template_catalog, TemplateCatalog};
 
-#[derive(Serialize)]
-pub struct TemplateCatalog {
-    parent: String,
-    templates: [Template; 3],
-}
-pub fn template_catalog(home: &Path) -> TemplateCatalog {
-    let sites = home.join("Sites");
-    let parent = if sites.is_dir() { &sites } else { home };
-    TemplateCatalog {
-        parent: parent.to_string_lossy().into_owned(),
-        templates: BUILTINS,
+impl Template {
+    fn from_release(id: TemplateId, release: Release) -> Self {
+        let legacy = id == Joomla && release.version.starts_with("3.");
+        Self {
+            id,
+            version: release.version,
+            size: release.size,
+            min_php: release.min_php,
+            max_php: legacy.then_some("7.4"),
+            legacy,
+            hash: release.checksum,
+        }
     }
 }
 
@@ -65,6 +65,7 @@ pub fn template_catalog(home: &Path) -> TemplateCatalog {
 #[derive(Deserialize)]
 pub struct CreateTemplate {
     pub template: TemplateId,
+    pub version: String,
     pub parent: String,
     pub folder: String,
     pub project: Project,
@@ -101,12 +102,6 @@ fn err(e: impl std::fmt::Display) -> String {
 }
 
 impl TemplateId {
-    fn template(self) -> Template {
-        BUILTINS
-            .into_iter()
-            .find(|t| t.id == self)
-            .expect("built-in template")
-    }
     fn name(self) -> &'static str {
         match self {
             Wordpress => "WordPress",
@@ -224,35 +219,86 @@ impl Template {
             self.version
         ))
     }
-    fn verified(&self, mut f: fs::File, notify: Notify<'_>) -> Result<Option<fs::File>, String> {
+    fn verified(
+        &self,
+        mut f: fs::File,
+        notify: Notify<'_>,
+    ) -> Result<Option<(fs::File, String)>, String> {
         report(notify, "verify", 0, self.size)?;
         if f.metadata().map_err(err)?.len() != self.size {
             return Ok(None);
         }
+        // WordPress.org publishes SHA-1 for new ZIPs. Check that independently
+        // of the SHA-256 we always compute for reuse of the local file.
+        let mut upstream = (self.id == Wordpress && self.hash.len() == 40)
+            .then(|| ring::digest::Context::new(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY));
         let mut sha = Sha256::new();
-        std::io::copy(&mut f, &mut sha).map_err(err)?;
-        Ok((format!("{:x}", sha.finalize()) == self.hash).then_some(f))
+        let mut bytes = [0; 32 * 1024];
+        loop {
+            let len = f.read(&mut bytes).map_err(err)?;
+            if len == 0 {
+                break;
+            }
+            sha.update(&bytes[..len]);
+            if let Some(ctx) = &mut upstream {
+                ctx.update(&bytes[..len]);
+            }
+        }
+        let digest = format!("{:x}", sha.finalize());
+        let matches = match upstream {
+            Some(ctx) => {
+                use std::fmt::Write;
+                let mut hash = String::with_capacity(40);
+                for byte in ctx.finish().as_ref() {
+                    write!(&mut hash, "{byte:02x}").unwrap();
+                }
+                hash == self.hash
+            }
+            None => digest == self.hash,
+        };
+        Ok(matches.then_some((f, digest)))
+    }
+
+    fn cached_archive(&self, cache: &Path, notify: Notify<'_>) -> Result<Option<fs::File>, String> {
+        let Ok(file) = fs::File::open(cache) else {
+            return Ok(None);
+        };
+        let Some((verified, digest)) = self.verified(file, notify)? else {
+            return Ok(None);
+        };
+        if self.hash.len() == 40 {
+            let mut saved = String::new();
+            let read = fs::File::open(cache.with_extension("zip.sha256"))
+                .and_then(|f| f.take(65).read_to_string(&mut saved));
+            if read.is_err() || saved != digest {
+                return Ok(None);
+            }
+        }
+        Ok(Some(verified))
     }
     fn archive(&self, home: &Path, notify: Notify<'_>) -> Result<fs::File, String> {
         let cache = self.archive_path(home);
         let folder = cache.parent().unwrap();
         private_dir(folder)?;
-        if let Ok(file) = fs::File::open(&cache) {
-            if let Some(verified) = self.verified(file, notify)? {
-                return Ok(verified);
-            }
+        if let Some(verified) = self.cached_archive(&cache, notify)? {
+            return Ok(verified);
         }
         let download = tempfile::NamedTempFile::new_in(folder)
             .map_err(err)?
             .into_temp_path();
-        download_file(self.url, self.size, &download, |n| {
-            report(notify, "download", n, self.size)
-        })?;
-        let file = self
+        download_file(
+            &archive_url(self.id, &self.version),
+            self.size,
+            &download,
+            |n| report(notify, "download", n, self.size),
+        )?;
+        let (file, digest) = self
             .verified(fs::File::open(&download).map_err(err)?, notify)?
             .ok_or("Template checksum or download size mismatch. No code was installed.")?;
         // Continue with the same verified file descriptor even if caching fails.
-        let _ = download.persist(cache);
+        if download.persist(&cache).is_ok() && self.hash.len() == 40 {
+            let _ = crate::write_atomic(&cache.with_extension("zip.sha256"), digest.as_bytes());
+        }
         Ok(file)
     }
 
@@ -354,20 +400,129 @@ fn php_command(php: &str, ini: Option<&Path>) -> Result<Command, String> {
     Ok(cmd)
 }
 
-fn preflight(php: &str, ini: Option<&Path>, kind: TemplateId) -> Result<(), String> {
-    let mut cmd = php_command(php, ini)?;
-    let (check,need)=match kind{
-        Joomla=>("PHP_VERSION_ID >= 80300 && extension_loaded('mysqli') && extension_loaded('mbstring') && extension_loaded('xml') && extension_loaded('SimpleXML') && extension_loaded('zlib')","Joomla requires PHP 8.3+ with MySQLi, mbstring, XML, SimpleXML and zlib."),
-        Wordpress=>("PHP_VERSION_ID >= 70400 && extension_loaded('mysqli') && extension_loaded('json')","WordPress requires PHP 7.4+ with MySQLi and JSON."),
-        Php=>return Ok(())
+impl Template {
+    fn check_php(&self, php: &str, site: &str) -> Result<(), String> {
+        fn parts(version: &str) -> [u32; 3] {
+            let mut parts = version.split('.');
+            std::array::from_fn(|_| parts.next().and_then(|s| s.parse().ok()).unwrap_or(0))
+        }
+        let actual = parts(php);
+        if actual >= parts(&self.min_php)
+            && self
+                .max_php
+                .is_none_or(|max| actual[..2] <= parts(max)[..2])
+        {
+            return Ok(());
+        }
+        let end = self
+            .max_php
+            .map_or("or later".to_string(), |max| format!("through {max}.x"));
+        Err(format!(
+            "{site} needs PHP {} {end}. Choose a compatible PHP build for this project.",
+            self.min_php
+        ))
+    }
+}
+
+// A user can upgrade a site in place. Inspect only a short header, without
+// loading or executing project code to detect the new requirements.
+fn read_header(path: PathBuf) -> Option<String> {
+    if !fs::symlink_metadata(&path).ok()?.is_file() {
+        return None;
+    }
+    let mut header = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(8192)
+        .read_to_end(&mut header)
+        .ok()?;
+    Some(String::from_utf8_lossy(&header).into_owned())
+}
+
+fn joomla_major(root: &Path) -> Option<String> {
+    let text = read_header(root.join("administrator/manifests/files/joomla.xml"))?;
+    let version = text.split_once("<version>")?.1.split_once("</version>")?.0;
+    Some(version.trim().split_once('.')?.0.to_owned())
+}
+
+fn wordpress_min_php(root: &Path) -> Option<String> {
+    let text = read_header(root.join("wp-includes/version.php"))?;
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() == "$required_php_version" {
+            let min = value
+                .trim()
+                .strip_suffix(';')?
+                .trim()
+                .trim_matches(['\'', '"']);
+            return (version_parts(min)? >= [7, 4, 4]).then(|| min.to_owned());
+        }
+    }
+    None
+}
+
+pub(super) fn check_runtime(project: &Project, php: &str) -> Result<(), String> {
+    match project.template {
+        Some(Joomla) => {
+            if let Some(major) = joomla_major(Path::new(&project.root)) {
+                if let Some(pin) = BUILTINS
+                    .iter()
+                    .find(|t| t.id == Joomla && t.version.split('.').next() == Some(&major))
+                {
+                    return pin.check_php(php, &format!("Joomla {major}"));
+                }
+            }
+            Ok(())
+        }
+        Some(Wordpress) => {
+            let mut pin = BUILTINS
+                .iter()
+                .find(|t| t.id == Wordpress)
+                .expect("WordPress template")
+                .clone();
+            if let Some(min) = wordpress_min_php(Path::new(&project.root)) {
+                pin.min_php = min;
+            }
+            pin.check_php(php, "WordPress")
+        }
+        _ => Ok(()),
+    }
+}
+
+fn preflight(php: &str, ini: Option<&Path>, template: &Template) -> Result<(), String> {
+    let extensions: &[&str] = match template.id {
+        Joomla => &["mysqli", "mbstring", "xml", "SimpleXML", "zlib", "json"],
+        Wordpress => &["mysqli", "json"],
+        Php => return Ok(()),
     };
-    let out = cmd
-        .arg("-r")
-        .arg(format!("exit(({check}) ? 0 : 1);"))
+    // Probe the actual project runtime, including custom binaries which have
+    // no version in the inventory. Never interpolate user input into PHP.
+    let out = php_command(php, ini)?
+        .args(["-r", "echo PHP_MAJOR_VERSION, '.', PHP_MINOR_VERSION, '.', PHP_RELEASE_VERSION, '/', implode(',',get_loaded_extensions());"])
         .output()
         .map_err(err)?;
-    if !out.status.success() {
-        return Err(need.into());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let name = format!("{} {}", template.id.name(), template.version);
+    let (version, modules) = stdout
+        .trim()
+        .split_once('/')
+        .filter(|_| out.status.success())
+        .ok_or_else(|| {
+            format!("Could not check PHP for {name}. Verify the selected PHP executable.")
+        })?;
+    template.check_php(version, &name)?;
+    let missing = extensions
+        .iter()
+        .copied()
+        .filter(|ext| !modules.split(',').any(|m| m.eq_ignore_ascii_case(ext)))
+        .collect::<Vec<_>>();
+    if !missing.is_empty() {
+        return Err(format!(
+            "Enable the missing PHP extensions for {name} in Settings ({}).",
+            missing.join(", ")
+        ));
     }
     Ok(())
 }
@@ -392,7 +547,7 @@ fn bootstrap(
     script.write_all(code.as_bytes()).map_err(err)?;
     let script = script.into_temp_path();
     let data = serde_json::json!({
-        "root":site.root,"url":site.address().trim_end_matches('/'),"title":site.name,
+        "version":request.version,"root":site.root,"url":site.address().trim_end_matches('/'),"title":site.name,
         "admin":request.admin,"email":request.email,"password":request.password,
         "db":db,"smtpPort":if site.mail{site.mail_port}else{0}
     });
@@ -498,8 +653,8 @@ impl Manager {
         notify: Notify<'_>,
     ) -> Result<(), String> {
         request.validate()?;
+        let template = request.template.select(&self.home, &request.version)?;
         let parent = self.validate_destination(&request)?;
-        let template = request.template.template();
         let cms = template.id != Php;
         let mut p = request.project.clone();
         p.id = Uuid::new_v4().simple().to_string();
@@ -509,7 +664,7 @@ impl Manager {
             .to_str()
             .ok_or("Choose a UTF-8 destination.")?
             .to_owned();
-        p.host = p.host.trim().to_ascii_lowercase();
+        p.normalize_hosts();
         p.mysql = cms;
         p.postgresql = false;
         p.template = Some(template.id);
@@ -565,7 +720,7 @@ impl Manager {
             .zip(temporary.as_ref())
             .map(|(p, tmp)| p.write(tmp.path()))
             .transpose()?;
-        preflight(&settings.php, ini.as_deref(), template.id)?;
+        preflight(&settings.php, ini.as_deref(), &template)?;
         let archive = if cms {
             Some(template.archive(&self.home, notify)?)
         } else {
@@ -665,10 +820,8 @@ impl Manager {
         }
         let _ = site.keep();
         let _ = work.keep();
-        self.record(
-            "LiteAMP",
-            format!("{} project created.", template.id.name()),
-        );
+        let name = format!("{} {}", template.id.name(), template.version);
+        self.record("LiteAMP", format!("{} project created.", name.trim_end()));
         Ok(())
     }
 }
@@ -677,6 +830,10 @@ impl Manager {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, TcpListener, TcpStream};
+
+    fn newest(id: TemplateId) -> Template {
+        BUILTINS.iter().find(|t| t.id == id).unwrap().clone()
+    }
 
     fn fresh(id: TemplateId) -> (TempDir, Manager, CreateTemplate) {
         let tmp = Builder::new()
@@ -706,6 +863,7 @@ mod tests {
         project.root.clear();
         let request = CreateTemplate {
             template: id,
+            version: newest(id).version,
             parent: tmp.path().to_str().unwrap().into(),
             folder: "local-demo".into(),
             project,
@@ -714,6 +872,110 @@ mod tests {
             password: format!("A9!{}", Uuid::new_v4().simple()),
         };
         (tmp, workspace, request)
+    }
+
+    #[test]
+    fn catalog_publishes_distinct_verified_versions_in_default_order() {
+        let root = tempfile::tempdir().unwrap();
+        let public = serde_json::to_value(template_catalog(root.path(), root.path())).unwrap();
+        let entries = public["templates"].as_array().unwrap();
+        let mut paths = std::collections::HashSet::new();
+        assert_eq!(entries.len(), BUILTINS.len());
+        for (pin, entry) in BUILTINS.iter().zip(entries) {
+            assert_eq!(entry["version"], pin.version);
+            assert_eq!(entry["minPhp"], pin.min_php);
+            assert_eq!(entry["maxPhp"], serde_json::json!(pin.max_php));
+            assert_eq!(entry["legacy"], pin.legacy);
+            assert!(entry.get("url").is_none() && entry.get("hash").is_none());
+            assert_eq!(
+                pin.id.select(root.path(), &pin.version).unwrap().hash,
+                pin.hash
+            );
+            assert!(paths.insert(pin.archive_path(root.path())));
+            if pin.id != Php {
+                let url = archive_url(pin.id, &pin.version);
+                assert!(pin.size > 0 && url.starts_with("https://") && url.contains(&pin.version));
+                assert!(pin.hash.len() == 64 && pin.hash.bytes().all(|b| b.is_ascii_hexdigit()));
+            }
+        }
+        for id in [Wordpress, Joomla] {
+            let releases = BUILTINS
+                .iter()
+                .filter(|t| t.id == id)
+                .map(|t| {
+                    t.version
+                        .split('.')
+                        .map(|p| p.parse::<u32>().unwrap())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            assert!(releases.len() > 1 && !newest(id).legacy);
+            assert!(releases.windows(2).all(|p| p[0][..2] > p[1][..2]));
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_or_mismatched_versions_before_installing() {
+        let (tmp, mut w, mut r) = fresh(Joomla);
+        let before = w.cfg.selected.clone();
+        let path = tmp.path().join(&r.folder);
+        for invalid in [
+            "",
+            "latest",
+            "../../site",
+            "https://example.test/x.zip",
+            &newest(Wordpress).version,
+        ] {
+            assert!(Joomla.select(&w.home, invalid).is_err());
+        }
+        assert!(Php.select(&w.home, &newest(Joomla).version).is_err());
+        assert!(Wordpress.select(&w.home, "3.10.12").is_err());
+        r.version = newest(Wordpress).version;
+        assert!(w
+            .create_template(r, &|_| panic!("unexpected deployment"))
+            .unwrap_err()
+            .contains("version"));
+        assert_eq!(w.cfg.selected, before);
+        assert!(!path.exists() && !w.running());
+    }
+
+    #[test]
+    fn wordpress_runtime_reads_the_installed_requirement_after_an_upgrade() {
+        let (tmp, _w, r) = fresh(Wordpress);
+        let mut project = r.project;
+        project.template = Some(Wordpress);
+        project.root = r.parent;
+        let path = tmp.path().join("wp-includes/version.php");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "<?php\n$required_php_version = '7.4';").unwrap();
+        assert!(check_runtime(&project, "7.4.3").is_err());
+        assert!(check_runtime(&project, "7.4.33").is_ok());
+        fs::write(&path, "<?php\n$required_php_version = '8.2';").unwrap();
+        assert!(check_runtime(&project, "8.1.33").is_err());
+        assert!(check_runtime(&project, "8.2.0").is_ok());
+    }
+
+    #[test]
+    fn joomla_runtime_follows_installed_major_even_after_upgrade() {
+        let (tmp, _w, r) = fresh(Joomla);
+        let mut project = r.project;
+        project.template = Some(Joomla);
+        project.root = r.parent;
+        let manifest = tmp.path().join("administrator/manifests/files/joomla.xml");
+        fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        let install =
+            |version| fs::write(&manifest, format!("<version>{version}</version>")).unwrap();
+        install("3.10.12");
+        assert!(check_runtime(&project, "7.4.3").is_err());
+        assert!(check_runtime(&project, "7.4.4").is_ok());
+        assert!(check_runtime(&project, "7.4.33").is_ok());
+        assert!(check_runtime(&project, "8.0.0").is_err());
+        install("5.4.13");
+        assert!(check_runtime(&project, "8.0.30").is_err());
+        assert!(check_runtime(&project, "8.1.0").is_ok());
+        install("6.3.0");
+        assert!(check_runtime(&project, "8.2.30").is_err());
+        assert!(check_runtime(&project, "8.3.0").is_ok());
     }
 
     #[test]
@@ -735,13 +997,13 @@ mod tests {
     #[test]
     fn rejects_damaged_releases_and_unsafe_archives() {
         let root = tempfile::tempdir().unwrap();
-        let template = Joomla.template();
+        let template = newest(Joomla);
         let archive = root.path().join("fixture.zip");
         let notify = |_: TemplateProgress| true;
         fs::write(&archive, b"broken").unwrap();
         let same_length = Template {
             size: 6,
-            ..template
+            ..template.clone()
         };
         assert!(same_length
             .verified(fs::File::open(&archive).unwrap(), &notify)
@@ -883,19 +1145,15 @@ mod tests {
             }
         }
     }
-    fn roundtrip(id: TemplateId) {
-        let (tmp, mut w, r) = fresh(id);
-        let template = id.template();
+    fn roundtrip(template: Template) {
+        let id = template.id;
+        let (tmp, mut w, mut r) = fresh(id);
+        r.version = template.version.clone();
         if let Some(dir) = std::env::var_os("LITEAMP_TEMPLATE_ARCHIVES") {
             if id != Php {
                 let path = template.archive_path(&w.home);
                 private_dir(path.parent().unwrap()).unwrap();
-                let file = if id == Wordpress {
-                    "wordpress.zip"
-                } else {
-                    "joomla.zip"
-                };
-                fs::copy(Path::new(&dir).join(file), &path).unwrap();
+                fs::copy(Path::new(&dir).join(path.file_name().unwrap()), &path).unwrap();
             }
         }
         let secret = r.password.clone();
@@ -904,7 +1162,7 @@ mod tests {
         let observed = std::cell::RefCell::new(&mut phases);
         w.create_template(r, &|ev| {
             if observed.borrow_mut().insert(ev.phase) {
-                eprintln!("{id:?} {}", ev.phase)
+                eprintln!("{id:?} {} {}", template.version, ev.phase)
             }
             true
         })
@@ -927,6 +1185,20 @@ mod tests {
             "The home page should have the chosen site title."
         );
         if id != Php {
+            let (manifest, expected) = if id == Wordpress {
+                (
+                    "wp-includes/version.php",
+                    format!("$wp_version = '{}';", template.version),
+                )
+            } else {
+                (
+                    "administrator/manifests/files/joomla.xml",
+                    format!("<version>{}</version>", template.version),
+                )
+            };
+            assert!(fs::read_to_string(Path::new(&p.root).join(manifest))
+                .unwrap()
+                .contains(&expected));
             let db = w.credentials(ServiceId::Mysql).unwrap();
             assert!(!fs::read_to_string(&config_file)
                 .unwrap()
@@ -975,16 +1247,29 @@ mod tests {
     #[test]
     #[ignore = "requires managed Apache, PHP and MySQL, downloads WordPress unless a test archive is supplied"]
     fn real_wordpress() {
-        roundtrip(Wordpress)
+        for template in BUILTINS.iter().filter(|t| t.id == Wordpress) {
+            roundtrip(template.clone());
+        }
     }
     #[test]
     #[ignore = "requires managed Apache, PHP and MySQL, downloads Joomla unless a test archive is supplied"]
     fn real_joomla() {
-        roundtrip(Joomla)
+        for template in BUILTINS.iter().filter(|t| t.id == Joomla && !t.legacy) {
+            roundtrip(template.clone());
+        }
+    }
+    #[test]
+    #[ignore = "requires Apache, PHP 7.4 and MySQL, downloads Joomla 3 unless a test archive is supplied"]
+    fn joomla3_roundtrip() {
+        roundtrip(
+            Joomla
+                .select(tempfile::tempdir().unwrap().path(), "3.10.12")
+                .unwrap(),
+        );
     }
     #[test]
     #[ignore = "requires managed Apache and PHP"]
     fn real_php() {
-        roundtrip(Php)
+        roundtrip(newest(Php))
     }
 }

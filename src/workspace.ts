@@ -40,7 +40,7 @@ export function needsRuntime(id: ServiceId, snapshot: Snapshot): boolean {
   return snapshot.services.some((service) => service.id === id && service.missing)
 }
 
-function projectPhp(project: Project, snapshot: Snapshot) {
+export function projectPhp(project: Project, snapshot: Snapshot) {
   const { php, fpm } = project.phpRuntime ?? snapshot.settings
   return snapshot.phpVersions.find(
     (build) => build.php === php && (snapshot.platform === 'windows' || build.fpm === fpm),
@@ -232,20 +232,93 @@ export function portConflict(
   return ''
 }
 
-export function invalidAddress(p: Project, snapshot: Snapshot, original?: Project): string {
-  const labels = p.host.split('.')
-  const suffix = labels.pop()
-  if (
-    p.host &&
-    (!labels.length ||
-      (suffix !== 'localhost' && suffix !== 'test') ||
-      p.host.length > 253 ||
-      labels.some((label) => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)))
+export type AddressSection = 'address' | 'aliases' | 'rewrites'
+export const maxAliases = 8
+
+// Empty rows are just placeholders in the editor. Preserve duplicates for validation.
+export function normalizeAliases(aliases: string[] = []) {
+  return aliases.map((name) => name.trim().toLowerCase()).filter(Boolean)
+}
+
+export function routingChanged(previous: Project, next: Project) {
+  const aliases = previous.aliases ?? []
+  const edited = next.aliases ?? []
+  return (
+    previous.host !== next.host ||
+    !!previous.wildcard !== !!next.wildcard ||
+    (previous.rewrite ?? 'inherit') !== (next.rewrite ?? 'inherit') ||
+    aliases.length !== edited.length ||
+    aliases.some((name, index) => name !== edited[index])
   )
-    return 'Use a local domain such as shop.localhost or shop.test. Leave it blank for 127.0.0.1.'
-  if (p.host && snapshot.projects.some((other) => other.id !== p.id && other.host === p.host)) {
-    return 'Another project uses this domain. Choose a different local name.'
+}
+
+function validDomain(host: string) {
+  const labels = host.split('.')
+  const suffix = labels.pop()
+  return (
+    labels.length > 0 &&
+    (suffix === 'localhost' || suffix === 'test') &&
+    host.length <= 253 &&
+    labels.every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))
+  )
+}
+
+export function supportsWildcard(host: string) {
+  return host.length <= 251 && host.endsWith('.localhost') && validDomain(host)
+}
+
+function coversSubdomain(project: Project, host: string) {
+  return project.wildcard && host.slice(host.indexOf('.') + 1) === project.host
+}
+
+export function domainIssue(p: Project, snapshot: Snapshot): { section: AddressSection; message: string } | null {
+  const address = (message: string) => ({ section: 'address' as const, message })
+  const aliases = (message: string) => ({ section: 'aliases' as const, message })
+  const extra = p.aliases ?? []
+  if (!p.host) {
+    return p.wildcard || extra.length ? address('Enter a local domain before adding aliases or a wildcard.') : null
   }
+  if (!validDomain(p.host)) {
+    return address('Use a local domain such as shop.localhost or shop.test. Leave it blank for 127.0.0.1.')
+  }
+  if (p.wildcard && !supportsWildcard(p.host)) {
+    return aliases('Turn off wildcard subdomains or use a .localhost domain with up to 251 characters.')
+  }
+  if (extra.length > maxAliases) return aliases(`Use up to ${maxAliases} aliases per site.`)
+  const names = new Set([p.host])
+  for (const alias of extra) {
+    if (!validDomain(alias) || !alias.endsWith('.localhost')) {
+      return aliases('Use a .localhost alias such as shop-preview.localhost, without a protocol, port or path.')
+    }
+    if (names.has(alias)) return aliases(`${alias} is already on this project. Give each address a unique name.`)
+    if (coversSubdomain(p, alias)) return aliases(`*.${p.host} already covers ${alias}. Remove that alias.`)
+    names.add(alias)
+  }
+  // Reserve names even for stopped projects. Include both directions when an
+  // exact name and a wildcard from different sites might cover the same URL.
+  for (const other of snapshot.projects) {
+    if (other.id === p.id || !other.host) continue
+    const others = [other.host, ...(other.aliases ?? [])]
+    for (const name of others) {
+      if (names.has(name)) {
+        const issue = name === p.host ? address : aliases
+        return issue(`${other.name} already uses ${name}. Choose another local name.`)
+      }
+      if (coversSubdomain(p, name)) return aliases(`*.${p.host} overlaps with ${name} on ${other.name}.`)
+    }
+    for (const name of names) {
+      if (coversSubdomain(other, name)) {
+        const issue = name === p.host ? address : aliases
+        return issue(`${other.name} already covers ${name} with *.${other.host}.`)
+      }
+    }
+  }
+  return null
+}
+
+export function invalidAddress(p: Project, snapshot: Snapshot, original?: Project): string {
+  const issue = domainIssue(p, snapshot)
+  if (issue) return issue.message
   const high = (port: number) => Number.isInteger(port) && port >= 1024 && port <= 65535
   if (p.port !== 80 && !high(p.port)) return 'Choose HTTP port 80 or a port from 1024 to 65535.'
   if (p.https && p.httpsPort !== 443 && !high(p.httpsPort)) {

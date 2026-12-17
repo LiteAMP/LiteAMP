@@ -1,6 +1,7 @@
 //! Loopback-only port sharing for named sites. Apache still handles HTTP,
 //! certificates, TLS and PHP. We only inspect Host or the TLS ClientHello and
 //! pass the original bytes through. No listener survives its last site.
+use crate::config::valid_domain;
 use std::{
     collections::HashMap,
     io,
@@ -16,7 +17,66 @@ use tokio::{
     time::timeout,
 };
 
-type Routes = Arc<Mutex<HashMap<String, u16>>>;
+/// Authorize names before using them in Apache, certificate SANs or the router.
+/// An asterisk is never user input. Only the selected primary name can expand.
+pub(crate) fn validate_hosts(host: &str, aliases: &[String], wildcard: bool) -> Result<(), String> {
+    if host == "127.0.0.1" && aliases.is_empty() && !wildcard {
+        return Ok(());
+    }
+    if !valid_domain(host) {
+        return Err("Choose a local hostname such as shop.localhost or shop.test, without a protocol or port.".into());
+    }
+    if wildcard && (!host.ends_with(".localhost") || host.len() > 251) {
+        return Err(
+            "Wildcard subdomains require a .localhost domain of at most 251 characters.".into(),
+        );
+    }
+    if aliases.len() > 8 {
+        return Err("Use up to 8 aliases per project.".into());
+    }
+    for (index, name) in aliases.iter().enumerate() {
+        if !name.ends_with(".localhost") || !valid_domain(name) {
+            return Err(
+                "Enter a .localhost alias without a protocol, wildcard, port or path.".into(),
+            );
+        }
+        if name == host || aliases[..index].contains(name) {
+            return Err(format!("{name} is already listed for this project."));
+        }
+        if wildcard && child_of(name, host) {
+            return Err(format!("{name} is already covered by *.{host}."));
+        }
+    }
+    Ok(())
+}
+
+fn child_of(name: &str, host: &str) -> bool {
+    name.split_once('.')
+        .is_some_and(|(_, parent)| parent == host)
+}
+
+struct Destination {
+    backend: u16,
+    wildcard: bool,
+}
+
+#[derive(Default)]
+struct Table(HashMap<String, Destination>);
+
+impl Table {
+    fn resolve(&self, name: &str) -> Option<u16> {
+        // One exact lookup and at most one parent lookup. Never match more
+        // labels than the certificate wildcard, even on plain HTTP.
+        if let Some(destination) = self.0.get(name) {
+            return Some(destination.backend);
+        }
+        let (_, parent) = name.split_once('.')?;
+        let destination = self.0.get(parent)?;
+        (destination.wildcard && valid_domain(name)).then_some(destination.backend)
+    }
+}
+
+type Routes = Arc<Mutex<Table>>;
 
 #[derive(Default)]
 pub(crate) struct Router {
@@ -31,23 +91,33 @@ struct Listener {
 
 pub(crate) struct Route {
     listener: Arc<Listener>,
-    host: String,
+    names: Vec<String>,
 }
 
 impl Router {
     pub(crate) fn shared(port: u16, host: &str) -> bool {
-        matches!(port, 80 | 443) && crate::config::valid_domain(host)
+        matches!(port, 80 | 443) && valid_domain(host)
     }
 
     pub(crate) fn available(&self, port: u16, host: &str) -> bool {
         if let Some(listener) = self.listeners.get(&port).and_then(Weak::upgrade) {
             return Self::shared(port, host)
-                && listener.routes.lock().is_ok_and(|r| !r.contains_key(host));
+                && listener
+                    .routes
+                    .lock()
+                    .is_ok_and(|r| r.resolve(host).is_none());
         }
         crate::config::free(port)
     }
 
-    pub(crate) fn attach(&mut self, port: u16, host: &str, backend: u16) -> Result<Route, String> {
+    pub(crate) fn attach(
+        &mut self,
+        port: u16,
+        host: &str,
+        aliases: &[String],
+        wildcard: bool,
+        backend: u16,
+    ) -> Result<Route, String> {
         if !Self::shared(port, host) || backend < 1024 {
             return Err("Only local domains can share ports 80 and 443.".into());
         }
@@ -68,25 +138,48 @@ impl Router {
                 listener
             }
         };
-        listener.register(host, backend)
+        listener.register(host, aliases, wildcard, backend)
     }
 }
 
 impl Listener {
-    fn register(self: Arc<Self>, host: &str, backend: u16) -> Result<Route, String> {
+    fn register(
+        self: Arc<Self>,
+        host: &str,
+        aliases: &[String],
+        wildcard: bool,
+        backend: u16,
+    ) -> Result<Route, String> {
+        validate_hosts(host, aliases, wildcard)?;
+        let names: Vec<_> = std::iter::once(host.to_owned())
+            .chain(aliases.iter().cloned())
+            .collect();
         {
             let mut routes = self
                 .routes
                 .lock()
                 .map_err(|_| "Cannot access the site list.")?;
-            if routes.contains_key(host) {
-                return Err(format!("Another site is already using {host}."));
+            // Publish the entire site atomically. A conflict in a later alias
+            // must not leave a route pointing to a failed site's former port.
+            if let Some(name) = names.iter().find(|name| routes.resolve(name).is_some()) {
+                return Err(format!("Another site is already using {name}."));
             }
-            routes.insert(host.to_owned(), backend);
+            if wildcard && routes.0.keys().any(|name| child_of(name, host)) {
+                return Err(format!("Another site already uses a subdomain of {host}."));
+            }
+            for name in &names {
+                routes.0.insert(
+                    name.clone(),
+                    Destination {
+                        backend,
+                        wildcard: wildcard && name == host,
+                    },
+                );
+            }
         }
         Ok(Route {
             listener: self,
-            host: host.to_owned(),
+            names,
         })
     }
 
@@ -137,7 +230,9 @@ impl Listener {
 impl Drop for Route {
     fn drop(&mut self) {
         if let Ok(mut routes) = self.listener.routes.lock() {
-            routes.remove(&self.host);
+            for name in &self.names {
+                routes.0.remove(name);
+            }
         }
     }
 }
@@ -205,7 +300,7 @@ async fn target(socket: &mut TcpStream, tls: bool) -> io::Result<(String, Vec<u8
 
 async fn forward(mut client: TcpStream, tls: bool, routes: Routes) -> io::Result<()> {
     let (host, data) = timeout(Duration::from_secs(10), target(&mut client, tls)).await??;
-    let lookup = || routes.lock().ok()?.get(&host).copied();
+    let lookup = || routes.lock().ok()?.resolve(&host);
     let Some(port) = lookup() else {
         if !tls {
             client
@@ -233,6 +328,98 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
 
+    #[test]
+    fn only_explicit_local_aliases_and_scoped_wildcards_are_authorized() {
+        let host = "demo.localhost";
+        let alias = "store.localhost";
+        assert!(validate_hosts(host, &[alias.into()], true).is_ok());
+        assert!(validate_hosts("demo.test", &[alias.into()], false).is_ok());
+        assert!(validate_hosts("127.0.0.1", &[alias.into()], false).is_err());
+        assert!(validate_hosts("demo.test", &[], true).is_err());
+        assert!(validate_hosts(host, &[alias.into(), alias.into()], false).is_err());
+        for invalid in [
+            host,
+            "*.localhost",
+            "bad*.localhost",
+            "demo.test",
+            "demo.localhost\nInclude x.localhost",
+            "store.demo.localhost",
+            "x.example.org",
+            ".localhost",
+        ] {
+            assert!(
+                validate_hosts(host, &[invalid.into()], true).is_err(),
+                "{invalid}"
+            );
+        }
+        let mut aliases = (0..8)
+            .map(|i| format!("name{i}.localhost"))
+            .collect::<Vec<_>>();
+        assert!(validate_hosts(host, &aliases, false).is_ok());
+        aliases.push("one-more.localhost".into());
+        assert!(validate_hosts(host, &aliases, false).is_err());
+        let long = format!(
+            "{}{}.localhost",
+            ("a".repeat(63) + ".").repeat(3),
+            "a".repeat(50)
+        );
+        assert_eq!(long.len(), 252);
+        assert!(validate_hosts(&long, &[], false).is_ok());
+        assert!(validate_hosts(&long, &[], true).is_err());
+    }
+
+    #[test]
+    fn aliases_and_wildcards_register_and_retire_together() {
+        let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let listener = Arc::new(Listener::new(socket, false).unwrap());
+        let lookup = |name: &str| listener.routes.lock().unwrap().resolve(name);
+        let site = listener
+            .clone()
+            .register("shop.localhost", &["retail.localhost".into()], true, 8080)
+            .unwrap();
+        for name in [
+            "shop.localhost",
+            "retail.localhost",
+            "eu-west.shop.localhost",
+            "0.shop.localhost",
+        ] {
+            assert_eq!(lookup(name), Some(8080), "{name}");
+        }
+        for name in [
+            "tenant.retail.localhost",
+            "deep.eu.shop.localhost",
+            "-a.shop.localhost",
+            "a-.shop.localhost",
+            "xx_shop.shop.localhost",
+            ".shop.localhost",
+            "othershop.localhost",
+            "shop.localhost.invalid",
+        ] {
+            assert_eq!(lookup(name), None, "{name}");
+        }
+        for name in ["retail.localhost", "eu.shop.localhost"] {
+            assert!(listener
+                .clone()
+                .register("new.localhost", &[name.into()], false, 8081)
+                .is_err());
+            assert_eq!(lookup("new.localhost"), None);
+            assert_eq!(lookup(name), Some(8080));
+        }
+        drop(site);
+        assert_eq!(lookup("retail.localhost"), None);
+        assert_eq!(lookup("eu.shop.localhost"), None);
+        let _other = listener
+            .clone()
+            .register("eu.shop.localhost", &[], false, 8081)
+            .unwrap();
+        assert!(listener
+            .clone()
+            .register("shop.localhost", &[], true, 8080)
+            .is_err());
+        assert_eq!(lookup("shop.localhost"), None);
+        assert_eq!(lookup("eu.shop.localhost"), Some(8081));
+    }
+
     // Exercise the real listener without reserving privileged ports on CI.
     #[test]
     fn routes_an_exact_host_and_releases_the_last_listener() {
@@ -241,9 +428,17 @@ mod tests {
         let listener = Arc::new(Listener::new(socket, false).unwrap());
         let backend = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = backend.local_addr().unwrap().port();
-        let live = listener.clone().register("one.localhost", port).unwrap();
-        assert!(listener.clone().register("one.localhost", port).is_err());
-        let other = listener.register("two.localhost", port).unwrap();
+        let live = listener
+            .clone()
+            .register("one.localhost", &[], false, port)
+            .unwrap();
+        assert!(listener
+            .clone()
+            .register("one.localhost", &[], false, port)
+            .is_err());
+        let other = listener
+            .register("two.localhost", &[], false, port)
+            .unwrap();
         let request = |name: &str| {
             let mut socket = std::net::TcpStream::connect(address).unwrap();
             socket

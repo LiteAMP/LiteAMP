@@ -2,6 +2,7 @@
   import { onMount, untrack } from 'svelte'
   import {
     chooseRoot,
+    refreshTemplateCatalog,
     templateCatalog,
     type Snapshot,
     type Project,
@@ -12,13 +13,17 @@
   import {
     activeServices,
     databases,
+    domainIssue,
     errorText,
     invalidAddress,
     localDomain,
+    normalizeAliases,
     portConflict,
+    routingChanged,
     serviceNames,
     suggestedDatabasePorts,
     templateNames,
+    type AddressSection,
   } from './workspace'
   import Icon from './Icon.svelte'
   import Modal from './Modal.svelte'
@@ -26,6 +31,7 @@
   import DatabasePorts from './DatabasePorts.svelte'
   import ProjectAddress from './ProjectAddress.svelte'
   import TemplateWizard from './TemplateWizard.svelte'
+  import { mergeCatalog, type VersionCheck } from './templateVersions'
 
   let {
     project,
@@ -73,8 +79,12 @@
   let automatic = $state(untrack(() => !project.id))
   const domain = $derived(automatic ? localDomain(draft.name) : draft.host)
   const host = $derived(domain.toLowerCase().trim())
-  const conflict = $derived(portConflict({ ...draft, host }, snapshot, undefined, project))
-  const launchConflict = $derived(portConflict({ ...draft, host }, snapshot))
+  const site = $derived({ ...draft, host, aliases: normalizeAliases(draft.aliases) })
+  const conflict = $derived(portConflict(site, snapshot, undefined, project))
+  const launchConflict = $derived(portConflict(site, snapshot))
+  let section = $state<AddressSection>('address')
+  let validateAddress = $state(false)
+  const addressError = $derived(validateAddress ? invalidAddress(site, snapshot, project) : '')
   let addressOpen = $state(
     untrack(() => {
       const busy = project.id === snapshot.selected && (snapshot.alternative || snapshot.httpsIssue)
@@ -85,7 +95,7 @@
   const mustStop = $derived(
     !!activeServices(project, snapshot) &&
       (draft.root.trim() !== project.root ||
-        host !== project.host ||
+        routingChanged(project, site) ||
         draft.port !== project.port ||
         draft.https !== project.https ||
         (draft.https && draft.httpsPort !== project.httpsPort) ||
@@ -102,7 +112,7 @@
   )
   let choosing = $state(false)
   let failure = $state('')
-  const message = $derived(failure || error)
+  const message = $derived(failure || addressError || error)
 
   let mode = $state<'existing' | TemplateId>('existing')
   const options = [
@@ -113,6 +123,7 @@
   ] as const
   let catalog = $state.raw<TemplateCatalog>()
   let catalogError = $state('')
+  const checks = $state<Partial<Record<TemplateId, VersionCheck>>>({})
 
   async function loadCatalog() {
     catalogError = ''
@@ -120,6 +131,21 @@
       catalog = await templateCatalog()
     } catch (err) {
       catalogError = errorText(err)
+    }
+  }
+
+  async function refreshVersions(force = false) {
+    const id = mode
+    if (!catalog || id === 'existing' || id === 'php' || checks[id]?.checking) return
+    // Opening a tab again should not start another request after a failure.
+    if (!force && (!catalog[id].stale || checks[id])) return
+    checks[id] = { checking: true }
+    try {
+      const updated = await refreshTemplateCatalog(id, force)
+      catalog = mergeCatalog(catalog, updated, id)
+      checks[id] = { checking: false }
+    } catch (err) {
+      checks[id] = { checking: false, error: errorText(err) || 'Could not check for versions.' }
     }
   }
 
@@ -160,10 +186,9 @@
     const name = draft.name.trim()
     const root = draft.root.trim()
     const next = {
-      ...draft,
+      ...site,
       name,
       root,
-      host,
       mailPort: draft.mail ? draft.mailPort : project.mailPort,
       httpsPort: draft.https ? draft.httpsPort : project.httpsPort,
     }
@@ -173,9 +198,13 @@
     } else if (others.some((p) => p.name.toLowerCase() === name.toLowerCase())) {
       failure = 'Another project already uses this name.'
     } else {
-      failure = invalidAddress(next, snapshot, project)
-      if (!failure) save(next, mustStop)
-      else addressOpen = true
+      failure = ''
+      validateAddress = true
+      if (!addressError) save(next, mustStop)
+      else {
+        section = domainIssue(site, snapshot)?.section ?? 'address'
+        addressOpen = true
+      }
     }
   }
 </script>
@@ -207,6 +236,8 @@
         <TemplateWizard
           template={mode}
           {catalog}
+          check={checks[mode]}
+          {refreshVersions}
           {project}
           {snapshot}
           {creating}
@@ -261,7 +292,7 @@
           </label>
         </div>
         <PhpPicker bind:draft bind:choosing {snapshot} {disabled} {focusPhp} />
-        <ProjectAddress bind:draft bind:automatic {project} {snapshot} {disabled} bind:open={addressOpen} />
+        <ProjectAddress bind:draft bind:automatic bind:section {project} {snapshot} {disabled} bind:open={addressOpen} />
         <div class="field">
           Start with Apache and PHP
           <div class="row wrap">

@@ -2,10 +2,13 @@ pub mod composer;
 mod composer_dist;
 mod composer_process;
 mod config;
+mod discovery;
+pub use discovery::{DiscoveredProject, Discovery, DiscoveryScan};
 mod extensions;
 mod xdebug;
 pub use extensions::{PhpExtensions, XdebugOptions};
 mod php_versions;
+mod rewrites;
 mod router;
 pub use php_versions::PhpVersion;
 pub mod database_options;
@@ -18,7 +21,8 @@ mod tls;
 pub use tls::SecurityInfo;
 mod manager;
 pub use manager::templates::{
-    template_catalog, CreateTemplate, TemplateCatalog, TemplateId, TemplateProgress,
+    refresh_template_catalog, template_catalog, CreateTemplate, TemplateCatalog, TemplateId,
+    TemplateProgress,
 };
 #[cfg(test)]
 mod manager_tests;
@@ -34,7 +38,9 @@ mod unix_updates;
 mod vault;
 pub mod web;
 pub mod web_options;
-pub use config::{suggested_root, write_atomic, LaunchPreferences, PhpRuntime, Project, Settings};
+pub use config::{
+    suggested_root, write_atomic, LaunchPreferences, PhpRuntime, Project, RewriteMode, Settings,
+};
 pub use manager::{Action, Log, Manager, Service, ServiceId, Snapshot};
 pub use packages::{Catalog, RuntimePackage};
 pub use vault::Credentials;

@@ -12,11 +12,15 @@
   import Avatar from './Avatar.svelte'
   import Badge from './Badge.svelte'
   import Icon from './Icon.svelte'
+  import ProjectDiscovery from './ProjectDiscovery.svelte'
+  import SiteAddresses from './SiteAddresses.svelte'
 
   let {
     snapshot,
     pending,
     openSite,
+    discoveryOpen = $bindable(false),
+    saveDiscovery,
     select,
     pin,
     edit,
@@ -26,7 +30,9 @@
   }: {
     snapshot: Snapshot
     pending: Progress | null
-    openSite: (project: Project) => void
+    openSite: (project: Project, host?: string) => void
+    discoveryOpen: boolean
+    saveDiscovery: (sites: Project[] | null) => Promise<boolean>
     select: (project: Project) => void
     pin: (project: Project) => void
     edit: (project: Project) => void
@@ -39,6 +45,8 @@
   const owners = $derived(runningPorts(snapshot))
   const count = $derived(snapshot.runningProjects.length)
   let onlyRunning = $state(false)
+  let discovered = $state(0)
+  let scanError = $state(false)
   const projects = $derived(
     onlyRunning ? snapshot.projects.filter((p) => activeServices(p, snapshot)) : snapshot.projects,
   )
@@ -53,12 +61,28 @@
       Running <span>{count}</span>
     </button>
   </div>
-  {#if count > 0}
-    <button class="btn" onclick={stopAll} {disabled} aria-label="Stop all projects">
-      <Icon name="square" size="sm" />Stop all
+  <div class="row wrap">
+    <button class="btn" class:highlight={discoveryOpen || discovered > 0}
+      aria-expanded={discoveryOpen} aria-controls="project-discovery"
+      onclick={() => (discoveryOpen = !discoveryOpen)} {disabled}>
+      <Icon name={scanError ? 'triangle-alert' : 'folder-plus'} size="sm" />
+      {discovered ? `Discover · ${discovered} new` : 'Discover projects'}
     </button>
-  {/if}
+    {#if count > 0}
+      <button class="btn" onclick={stopAll} {disabled} aria-label="Stop all projects">
+        <Icon name="square" size="sm" />Stop all
+      </button>
+    {/if}
+  </div>
 </div>
+<ProjectDiscovery root={snapshot.discoveryRoot} registered={snapshot.projects.length}
+  {disabled} bind:open={discoveryOpen} bind:count={discovered} bind:scanError
+  save={async (sites) => {
+    const result = await saveDiscovery(sites)
+    if (result && sites) onlyRunning = false
+    return result
+  }}
+/>
 <section class="panel projects" aria-label="Local projects">
   {#each projects as p (p.id)}
     {@const active = activeServices(p, snapshot)}
@@ -95,7 +119,11 @@
           {#if p.mysql}<span>MySQL</span>{/if}
           {#if p.postgresql}<span>PostgreSQL</span>{/if}
           {#if p.mail}<span>Mail</span>{/if}
+          {#if p.rewrite === 'htaccess'}<span>.htaccess</span>{/if}
         </div>
+        {#if p.wildcard || p.aliases?.length}
+          <SiteAddresses project={p} running={!!active?.web} {openSite} {disabled} />
+        {/if}
       </div>
       <div class="state" aria-live="polite">
         {#if conflict && !active && status.tone !== 'busy'}
@@ -145,6 +173,11 @@
   .toolbar {
     margin-bottom: 14px;
     flex-wrap: wrap;
+  }
+  .toolbar .highlight {
+    color: var(--accent-ink);
+    border-color: var(--purple-line);
+    background: var(--banner);
   }
   .tabs span {
     font-size: 0.81rem;
