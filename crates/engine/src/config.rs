@@ -91,6 +91,9 @@ pub struct Project {
     #[serde(default = "mail_port", rename = "mailPort")]
     pub mail_port: u16,
     pub mysql: bool,
+    /// This project's MySQL-compatible slot runs MariaDB. Older workspaces use MySQL.
+    #[serde(default)]
+    pub mariadb: bool,
     pub postgresql: bool,
     pub pinned: bool,
 }
@@ -102,6 +105,14 @@ fn mail_port() -> u16 {
 }
 
 impl Project {
+    pub(crate) fn mysql_name(&self) -> &'static str {
+        if self.mariadb {
+            "MariaDB"
+        } else {
+            "MySQL"
+        }
+    }
+
     pub(crate) fn normalize_hosts(&mut self) {
         self.host = self.host.trim().to_ascii_lowercase();
         for name in &mut self.aliases {
@@ -160,6 +171,9 @@ impl Project {
             resolved.php.clone_from(&runtime.php);
             resolved.fpm.clone_from(&runtime.fpm);
         }
+        if self.mariadb {
+            resolved.mysqld.clone_from(&defaults.mariadbd);
+        }
         resolved.mysql_port = self.mysql_port.unwrap_or(defaults.mysql_port);
         resolved.postgres_port = self.postgres_port.unwrap_or(defaults.postgres_port);
         resolved
@@ -207,6 +221,8 @@ pub struct Settings {
     pub php: String,
     pub fpm: String,
     pub mysqld: String,
+    #[serde(default)]
+    pub mariadbd: String,
     pub postgres: String,
     pub mysql_port: u16,
     pub postgres_port: u16,
@@ -227,6 +243,7 @@ impl Default for Settings {
             php: String::new(),
             fpm: String::new(),
             mysqld: String::new(),
+            mariadbd: String::new(),
             postgres: String::new(),
             mysql_port: 13306,
             postgres_port: 15432,
@@ -351,6 +368,7 @@ impl Config {
             mail: false,
             mail_port: mail_port(),
             mysql: false,
+            mariadb: false,
             postgresql: false,
             pinned: true,
         };
@@ -529,6 +547,8 @@ fn discover(home: &Path, variable: &str, group: &str, names: &[&str]) -> String 
             "postgresql@16",
             "mysql",
             "mysql@8.4",
+            "mariadb",
+            "mariadb@11.8",
         ] {
             let opt = Path::new(prefix).join("opt").join(pkg);
             paths.extend([opt.join("bin"), opt.join("sbin")]);
@@ -538,6 +558,14 @@ fn discover(home: &Path, variable: &str, group: &str, names: &[&str]) -> String 
         for name in names {
             let binary = dir.join(format!("{name}{}", env::consts::EXE_SUFFIX));
             if binary.is_file() {
+                // Many Unix MariaDB packages also install mysqld as a link to
+                // mariadbd. Do not advertise that same binary as Oracle MySQL.
+                #[cfg(unix)]
+                if group == "mysql"
+                    && fs::canonicalize(&binary).is_ok_and(|target| target.ends_with("mariadbd"))
+                {
+                    continue;
+                }
                 // A first launch or a missing settings file must never make
                 // an archived project runtime the default for new sites.
                 #[cfg(windows)]
@@ -600,6 +628,7 @@ impl Settings {
                 )
             },
             mysqld: discover(home, "LITEAMP_MYSQLD", "mysql", &["mysqld"]),
+            mariadbd: discover(home, "LITEAMP_MARIADBD", "mariadb", &["mariadbd"]),
             postgres: discover(home, "LITEAMP_POSTGRES", "postgresql", &["postgres"]),
             ..Self::default()
         }
@@ -611,6 +640,7 @@ impl Settings {
             ("PHP", &self.php),
             ("PHP-FPM", &self.fpm),
             ("MySQL", &self.mysqld),
+            ("MariaDB", &self.mariadbd),
             ("PostgreSQL", &self.postgres),
         ] {
             let p = Path::new(file);

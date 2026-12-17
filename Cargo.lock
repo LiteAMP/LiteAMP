@@ -2735,6 +2735,7 @@ dependencies = [
  "mail-parser",
  "pem 3.0.6",
  "pgp",
+ "quick-xml",
  "rcgen",
  "ring",
  "rustls",

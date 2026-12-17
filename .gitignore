@@ -19,3 +19,4 @@
 *.mobileprovision
 *.log
 .DS_Store
+exit

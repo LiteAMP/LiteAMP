@@ -26,12 +26,14 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/overview-dark.png">
-  <img src="docs/screenshots/overview.png" alt="Two sites running in LiteAMP. Harbor Goods uses Apache, PHP 8.6 and MySQL, with four messages in its test inbox." width="100%">
+  <img src="docs/screenshots/overview.png" alt="Two sites running in LiteAMP. Harbor Goods uses Apache, PHP 8.6 and MariaDB, with four messages in its test inbox." width="100%">
 </picture>
 
 Run a WordPress shop and a Joomla site [side by side](docs/user-guide.md#run-sites-side-by-side). Give each site its own PHP version, database and test inbox. [Discover existing sites](docs/user-guide.md#discover-existing-sites) in one folder or start from a PHP, WordPress or Joomla template.
 
 Working on an older extension? [Test Joomla 3 with PHP 7.4](docs/user-guide.md#legacy-php-for-joomla-3) while the rest of your projects stay on PHP 8. [Composer](docs/user-guide.md#use-composer) uses the PHP build you choose for each site. You can [manage extensions](docs/user-guide.md#manage-php-extensions) and [configure Xdebug](docs/user-guide.md#debug-with-xdebug) separately for each build.
+
+Before an upgrade, [clone your site](docs/user-guide.md#clone-a-site) to try it on a copy or [save a snapshot](docs/user-guide.md#save-and-restore-a-site) to restore files and data together. You can [browse tables and run SQL](docs/user-guide.md#work-with-data) in MySQL, MariaDB or PostgreSQL without leaving LiteAMP.
 
 ## Download
 
@@ -53,7 +55,7 @@ We've tested the full stack on Windows x64 and welcome hands-on testing on macOS
 2. **Open your first page.** In **Overview**, select **Welcome** and click **Start & open**. The page shows your PHP version and available database drivers.
 3. **Bring your own code.** Choose **Add project → Existing folder** and select your site's document root. If your framework has a `public` folder containing `index.php`, select that folder.
 
-**Starting from scratch?** Choose **PHP starter** to create an editable `index.php`. For WordPress or Joomla, install MySQL first. Open **Add project**, pick the CMS and PHP versions, and enter your administrator details. LiteAMP creates the site and database for you.
+**Starting from scratch?** Choose **PHP starter** to create an editable `index.php`. For WordPress or Joomla, install MySQL or MariaDB first. Open **Add project**, pick the CMS, PHP version and database engine, and enter your administrator details. LiteAMP creates the site and database for you.
 
 The wizard [checks for stable releases](docs/user-guide.md#create-a-project-from-a-template) when you open a CMS tab, once a day per CMS. Choose **Refresh** to check sooner. You can reuse a downloaded version offline.
 
@@ -64,9 +66,9 @@ Select any screenshot to open it at full size. The examples use sample projects,
 <table>
   <tr>
     <td width="50%" valign="top">
-      <a href="docs/screenshots/templates.png"><img src="docs/screenshots/templates.png" alt="Add project wizard with WordPress 7.2 and PHP 8.6 selected for Juniper Journal"></a>
+      <a href="docs/screenshots/templates.png"><img src="docs/screenshots/templates.png" alt="Add project wizard with WordPress 7.2, PHP 8.6 and MariaDB selected for Juniper Journal"></a>
       <br><strong>Start a WordPress site</strong><br>
-      Choose a release and PHP version, then review the local address and download size.
+      Choose a release, PHP version and database, then review the local address.
     </td>
     <td width="50%" valign="top">
       <a href="docs/screenshots/joomla.png"><img src="docs/screenshots/joomla.png" alt="Joomla 3.10.12 and PHP 7.4.33 selected for a local test site, with a legacy support warning"></a>
@@ -84,6 +86,30 @@ Select any screenshot to open it at full size. The examples use sample projects,
       <a href="docs/screenshots/projects.png"><img src="docs/screenshots/projects.png" alt="Two sites running on PHP 8.6 and 8.5, with individual controls and a filter for running projects"></a>
       <br><strong>Run sites side by side</strong><br>
       Start individual sites, filter running projects and choose PHP versions.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/screenshots/database.png"><img src="docs/screenshots/database.png" alt="MariaDB table browser showing ten rows from the WordPress wp_terms table"></a>
+      <br><strong>Explore a database</strong><br>
+      Filter tables by name and preview the rows in your project’s database.
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/screenshots/sql-editor.png"><img src="docs/screenshots/sql-editor.png" alt="SQL editor in dark mode showing the five most recently edited products and their publication status"></a>
+      <br><strong>Run SQL</strong><br>
+      Save a <a href="docs/screenshots/database-snapshots.png">database snapshot</a> before a migration, then check the results with a query.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/screenshots/site-snapshots.png"><img src="docs/screenshots/site-snapshots.png" alt="Three full-site snapshots for Harbor Goods with file counts, sizes and restore controls"></a>
+      <br><strong>Restore a site</strong><br>
+      Save the document root and local databases together before updating a plugin.
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/screenshots/clone-progress.png"><img src="docs/screenshots/clone-progress.png" alt="Harbor Sandbox clone with 10,400 of 16,000 files copied and the current folder visible"></a>
+      <br><strong>Clone a site</strong><br>
+      <a href="docs/screenshots/clone.png">Choose a new domain and folder</a>, then watch the file count and bytes copied as the clone progresses.
     </td>
   </tr>
   <tr>
@@ -159,7 +185,10 @@ Select any screenshot to open it at full size. The examples use sample projects,
 | Enable a PHP extension | Open **Settings → PHP → Extensions**, choose a build and search for the module. LiteAMP shows which sites will restart before you apply. [Manage extensions](docs/user-guide.md#manage-php-extensions) |
 | Pause at a breakpoint | Open **Settings → PHP → Xdebug**, start listening in your IDE and add `?XDEBUG_TRIGGER=1` to your local URL. [Set up step debugging](docs/user-guide.md#debug-with-xdebug) |
 | Open `https://shop.localhost` | In **Project settings**, set the domain, enable HTTPS and choose **Use 80 / 443**. Follow [local certificate setup](docs/user-guide.md#one-time-https-trust). |
-| Connect a database | Enable MySQL or PostgreSQL, start the project and choose **Databases → Connection**. [Copy the connection details](docs/user-guide.md#connect-a-database) into your local configuration. |
+| Connect a database | Choose MySQL or MariaDB, PostgreSQL, or both services. Start the project, open **Databases → Connection** and [copy the details](docs/user-guide.md#connect-a-database) into your local configuration. |
+| Inspect or move data | In **Databases**, [browse tables, run SQL or import and export a dump](docs/user-guide.md#work-with-data). Take a database snapshot before trying a migration. |
+| Try an upgrade on a copy | In **Projects**, click the history icon and choose [Clone site](docs/user-guide.md#clone-a-site). Each copy gets its own database credentials and ports. |
+| Undo changes to files and data | Open **Snapshots and cloning → Snapshots** to [save or restore the whole site](docs/user-guide.md#save-and-restore-a-site). |
 | Catch outgoing mail | Enable **Mail tester** and use **Mail → Copy .env**. The default SMTP address is `127.0.0.1:1025`. [Only mail routed to the tester is captured](docs/user-guide.md#mail-tester). |
 | Keep a site running after closing the window | Enable **Settings → General → Window behavior → Close to the system tray**. Use **Stop & Quit** from the tray menu when you're done. [Startup and tray options](docs/user-guide.md#startup-and-window-behavior) |
 | Check for a new LiteAMP version | Choose **About LiteAMP → Check for updates**. If the button is missing, use [GitHub Releases](https://github.com/LiteAMP/LiteAMP/releases). [How app updates work](docs/user-guide.md#update-liteamp) |

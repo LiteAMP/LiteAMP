@@ -4,6 +4,7 @@ import {
   domainIssue,
   invalidAddress,
   missingRuntimes,
+  needsRuntime,
   newProject,
   normalizeAliases,
   phpLabel,
@@ -43,6 +44,24 @@ function add(snapshot, id) {
   snapshot.projects.push(p)
   return p
 }
+
+test('MariaDB and MySQL readiness follow the project or draft engine', () => {
+  const snapshot = workspace()
+  const selected = add(snapshot, 'alpha')
+  const other = add(snapshot, 'beta')
+  other.mariadb = true
+  assert.deepEqual(missingRuntimes(selected, snapshot), [])
+  assert.deepEqual(missingRuntimes(other, snapshot), ['MariaDB'])
+  assert.equal(needsRuntime('mysql', snapshot, { ...selected, mariadb: true }), true)
+  snapshot.settings.mariadbd = '/opt/mariadb/bin/mariadbd'
+  snapshot.services.find(({ id }) => id === 'mysql').missing = true
+  assert.deepEqual(missingRuntimes(other, snapshot), [])
+  assert.deepEqual(missingRuntimes(selected, snapshot), ['MySQL'])
+  assert.deepEqual(missingRuntimes({ ...selected, mysql: false }, snapshot), [])
+  snapshot.selected = other.id
+  assert.deepEqual(missingRuntimes(other, snapshot), ['MariaDB'])
+  assert.deepEqual(missingRuntimes(selected, snapshot), ['MySQL'])
+})
 
 test('suggestions reserve web, mail and database ports even for stopped sites', () => {
   const snapshot = workspace()

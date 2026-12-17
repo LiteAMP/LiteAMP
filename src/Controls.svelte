@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { Snapshot, Project, Service, ServiceId } from './api'
   import {
-    serviceNames,
+    serviceName,
     serviceStatus,
     projectStatus,
     projectIssue,
@@ -13,6 +13,7 @@
   } from './workspace'
   import Icon from './Icon.svelte'
   import Badge from './Badge.svelte'
+  import ServiceLogo from './ServiceLogo.svelte'
 
   let {
     snapshot,
@@ -27,6 +28,7 @@
     copyUrl,
     terminal,
     composer,
+    openTools,
     details,
     toggle,
     run,
@@ -46,6 +48,7 @@
     copyUrl: () => void
     terminal: () => void
     composer: () => void
+    openTools?: (project: Project) => void
     setup: () => void
     setupWeb: () => void
     recheck: () => Promise<void>
@@ -145,6 +148,12 @@
       <button class="btn" onclick={composer} title="Composer" aria-label="Composer">
         <Icon name="package" size="sm" />Composer
       </button>
+      {#if openTools}
+        <button class="btn sq" title="Snapshots and cloning" aria-label="Snapshots and cloning"
+          onclick={() => openTools?.(project)} {disabled}>
+          <Icon name="history" size="sm" />
+        </button>
+      {/if}
       <button
         class="btn sq"
         title="Project settings"
@@ -174,16 +183,13 @@
   {/if}
 {/snippet}
 
-{#snippet serviceLogo(id: ServiceId)}
-  <span class="service-logo {id}"><img src="/assets/{id}.svg" alt="" /></span>
-{/snippet}
-
 {#snippet serviceSwitch(service: Service)}
+  {@const name = serviceName(service.id, project)}
   {#if !service.running && service.missing}
     <button
       class="runtime-link"
       onclick={service.id === 'php' && choosePhp ? editPhp : setup}
-      aria-label="Set up {serviceNames[service.id]}"
+      aria-label="Set up {name}"
       >Set up</button
     >
   {:else}
@@ -191,8 +197,8 @@
       class="toggle"
       role="switch"
       aria-checked={service.running}
-      aria-label="{serviceNames[service.id]} service"
-      title="{service.running ? 'Stop' : 'Start'} {serviceNames[service.id]}"
+      aria-label="{name} service"
+      title="{service.running ? 'Stop' : 'Start'} {name}"
       onclick={() => toggle(service)}
       {disabled}
     ></button>
@@ -208,15 +214,16 @@
     </div>
     {#each snapshot.services as service (service.id)}
       {@const status = serviceStatus(service, snapshot, pending)}
+      {@const name = serviceName(service.id, project)}
       <div class="tray-service">
         <button
           class="tray-detail"
           onclick={() => details(service.id)}
           {disabled}
-          aria-label="{serviceNames[service.id]} details, {status.label}"
+          aria-label="{name} details, {status.label}"
         >
-          {@render serviceLogo(service.id)}
-          <span>{serviceNames[service.id]}</span>
+          <ServiceLogo {project} id={service.id} />
+          <span>{name}</span>
           <span class="meta ell"
             >{service.port ? ':' + service.port : service.version}{service.id === 'apache' && project.https
               ? ' / ' + project.httpsPort
@@ -288,10 +295,10 @@
       >
     </div>
     {#each snapshot.services as service (service.id)}
-      {@const name = serviceNames[service.id]}
+      {@const name = serviceName(service.id, project)}
       <div class="service-grid service-row">
         <button class="service-ident" onclick={() => details(service.id)} {disabled}>
-          {@render serviceLogo(service.id)}
+          <ServiceLogo {project} id={service.id} />
           {name}
         </button>
         {#if service.id === 'php'}

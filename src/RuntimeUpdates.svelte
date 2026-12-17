@@ -27,7 +27,7 @@
     changed: boolean
     installing?: ServiceId
     install: (id: ServiceId, version?: string) => Promise<void>
-    paths: (id?: ServiceId) => void
+    paths: (id?: ServiceId | 'mariadb') => void
     stop: () => void
     platform: string
   } = $props()
@@ -49,6 +49,7 @@
   const phaseLabels = { download: 'Downloading', verify: 'Verifying', extract: 'Extracting' }
   const stage = $derived(cancelling ? 'Cancelling' : transfer ? phaseLabels[transfer.phase] : 'Preparing')
   const failures = $derived(packages.filter((pkg) => pkg.checkError))
+  const runtimeName = (pkg: RuntimePackage) => pkg.mariadb ? 'MariaDB' : serviceNames[pkg.id]
   const manual = $derived(
     platform !== 'windows' || (packages.length > 0 && packages.every((pkg) => pkg.status === 'manual')),
   )
@@ -69,13 +70,13 @@
       packages = await runtimePackages(check)
       if (check && !failures.length) {
         const current =
-          packages.length === 4 &&
-          packages.every(
+          packages.some((pkg) => !!pkg.installed) &&
+          packages.filter((pkg) => pkg.installed).every(
             (pkg) => pkg.status === 'installed' && pkg.version && pkg.version === pkg.installed,
           )
         const updates = packages.filter((pkg) => pkg.status === 'update').length
         feedback = current
-          ? 'All default runtimes are up to date.'
+          ? 'All installed runtimes are up to date.'
           : updates
             ? updates === 1
               ? '1 update available.'
@@ -214,14 +215,14 @@
   {:else if failures.length && !loading}
     <div role="alert" class="item warning">
       <p class="grow">
-        Could not check {new Intl.ListFormat('en').format(failures.map((pkg) => serviceNames[pkg.id]))}.
+        Could not check {new Intl.ListFormat('en').format(failures.map(runtimeName))}.
         Showing the last saved versions. Review the details below before retrying.
       </p>
       <button class="btn" onclick={() => load(true)} {disabled}>Retry</button>
     </div>
   {/if}
   {#if installing}
-    {@const label = [stage, serviceNames[installing], addingVersion].filter(Boolean).join(' ')}
+    {@const label = addingVersion === 'mariadb' ? stage + ' MariaDB' : [stage, serviceNames[installing], addingVersion].filter(Boolean).join(' ')}
     <div class="progress row">
       <div class="grow">
         <div class="between">
@@ -267,14 +268,16 @@
       {/if}
     </div>
   {/if}
-  {#each packages as pkg (pkg.id)}
-    {@const name = serviceNames[pkg.id]}
-    {@const active = installing === pkg.id && !addingVersion}
+  {#each packages as pkg (pkg.mariadb ? 'mariadb' : pkg.id)}
+    {@const name = runtimeName(pkg)}
+    {@const active = installing === pkg.id && (pkg.mariadb ? addingVersion === 'mariadb' : !addingVersion)}
     {@const update = pkg.status === 'update'}
     {@const ready = pkg.phpReleases?.some((build) => build.version === pkg.version && build.installed)}
     {@const action = ready ? 'Set default' : update ? 'Update' : 'Install'}
     <div class="item runtime-item">
-      <span class="service-logo {pkg.id}"><img src="/assets/{pkg.id}.svg" alt="" /></span>
+      <span class="service-logo {pkg.mariadb ? 'mariadb' : pkg.id}">
+        {#if pkg.mariadb}<Icon name="database" />{:else}<img src="/assets/{pkg.id}.svg" alt="" />{/if}
+      </span>
       <div class="grow">
         <div class="row wrap">
           <h3>{pkg.id === 'php' && !manual ? 'Default PHP' : name}</h3>
@@ -303,6 +306,9 @@
           </p>
         {/if}
         {#if pkg.note}<p class="meta break">{pkg.note}</p>{/if}
+        {#if pkg.mariadb && !manual && !pkg.note}
+          <p class="meta">Choose MySQL or MariaDB when setting up a project. Existing databases stay on their original engine.</p>
+        {/if}
         {#if pkg.id === 'php' && manual}
           <p class="meta break">
             Install additional PHP versions locally{platform === 'windows' ? '' : ' with matching PHP-FPM builds'}.
@@ -322,13 +328,13 @@
           class:primary={update || pkg.id === 'apache' || pkg.id === 'php'}
           aria-label="{action} {name}"
           disabled={disabled || running || changed || loading}
-          onclick={() => download(pkg.id)}
+          onclick={() => download(pkg.id, pkg.mariadb ? 'mariadb' : undefined)}
         >
           <Icon name={active ? 'clock' : ready ? 'circle-check' : 'download'} size="sm" />
           {active ? 'Installing…' : action}
         </button>
       {:else if pkg.status === 'manual' || manual}
-        <button class="btn" onclick={() => paths(pkg.id)} aria-label="Set {name} path">Set path</button>
+        <button class="btn" onclick={() => paths(pkg.mariadb ? 'mariadb' : pkg.id)} aria-label="Set {name} path">Set path</button>
       {:else if pkg.status === 'installed'}
         <span class="installed"><Icon name="circle-check" size="lg" /></span>
       {/if}

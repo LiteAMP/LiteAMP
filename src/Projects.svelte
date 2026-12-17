@@ -6,6 +6,7 @@
     portConflict,
     projectStatus,
     runningPorts,
+    serviceName,
     siteUrl,
     type Progress,
   } from './workspace'
@@ -25,6 +26,7 @@
     pin,
     edit,
     editPhp,
+    openTools,
     runProject,
     stopAll,
   }: {
@@ -37,6 +39,7 @@
     pin: (project: Project) => void
     edit: (project: Project) => void
     editPhp: (project: Project) => void
+    openTools: (project: Project) => void
     runProject: (project: Project, action: 'start' | 'stop') => void
     stopAll: () => void
   } = $props()
@@ -116,7 +119,7 @@
             {phpLabel(p, snapshot)}
             <Icon name="pencil" size="sm" />
           </button>
-          {#if p.mysql}<span>MySQL</span>{/if}
+          {#if p.mysql}<span>{serviceName('mysql', p)}</span>{/if}
           {#if p.postgresql}<span>PostgreSQL</span>{/if}
           {#if p.mail}<span>Mail</span>{/if}
           {#if p.rewrite === 'htaccess'}<span>.htaccess</span>{/if}
@@ -141,6 +144,10 @@
           {disabled}
         >
           <Icon name={p.pinned ? 'pin-off' : 'pin'} size="sm" />
+        </button>
+        <button class="icon-btn" aria-label="Snapshots and cloning for {p.name}" title="Snapshots and cloning"
+          onclick={() => openTools(p)} {disabled}>
+          <Icon name="history" size="sm" />
         </button>
         <button class="icon-btn" aria-label="Edit {p.name}" title="Project settings"
           onclick={() => edit(p)} {disabled}>
@@ -283,7 +290,7 @@
       justify-self: end;
     }
   }
-  @container (max-width: 340px) {
+  @container (max-width: 380px) {
     .project {
       grid-template-columns: minmax(0, 1fr);
     }

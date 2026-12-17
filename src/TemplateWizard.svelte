@@ -21,6 +21,7 @@
     normalizeAliases,
     phpLabel,
     projectPhp,
+    serviceName,
     siteUrl,
     templateNames,
     type AddressSection,
@@ -77,7 +78,16 @@
   let selected = $state.raw<TemplateRelease>()
   const entry = $derived(selectedRelease(releases, selected))
   const version = $derived(entry?.version ?? '')
-  let draft = $state<Project>(untrack(() => ({ ...project, mysql: cms, postgresql: false, mail: true })))
+  let draft = $state<Project>(
+    untrack(() => ({
+      ...project,
+      mysql: cms,
+      mariadb: cms && (project.mariadb ?? (!!snapshot.settings.mariadbd && !snapshot.settings.mysqld)),
+      postgresql: false,
+      mail: true,
+    })),
+  )
+  const engine = $derived(serviceName('mysql', draft))
   let parent = $state(untrack(() => catalog.parent))
   let customFolder = $state<string>()
   let automatic = $state(true)
@@ -116,7 +126,7 @@
     download: 'Downloading the release',
     verify: 'Verifying the download',
     extract: 'Unpacking site files',
-    database: 'Preparing MySQL',
+    database: 'Preparing the database',
     configure: 'Configuring your site',
     start: 'Starting services',
   }
@@ -364,7 +374,7 @@
       {:else if account}
         <div class="box summary">
           <strong class="break">{draft.name}</strong>
-          <span class="meta break">{url} · {name} {entry.version} · {phpLabel(draft, snapshot)} · MySQL</span>
+          <span class="meta break">{url} · {name} {entry.version} · {phpLabel(draft, snapshot)} · {engine}</span>
           {#if compatibility === 'incompatible'}
             <small class="note" role="alert">Go back to select {phpRange(entry)} for this site.</small>
           {/if}
@@ -471,11 +481,17 @@
           </div>
           <small class="description release" id="release-info" role="status">
             <span class="row"><Icon name="download" size="sm" />{size(entry.size)}</span>
-            <span class="row"><Icon name="database" size="sm" />Private MySQL database</span>
             {#if compatibility !== 'incompatible'}
               <span class="row"><Icon name="code-xml" size="sm" />{phpRange(entry)}</span>
             {/if}
           </small>
+          <div class="between row wrap database-choice">
+            <span class="row" id="engine-label"><Icon name="database" size="sm" />Private database</span>
+            <div class="tabs" role="group" aria-labelledby="engine-label">
+              <button type="button" aria-pressed={!draft.mariadb} {disabled} onclick={() => (draft.mariadb = false)}>MySQL</button>
+              <button type="button" aria-pressed={!!draft.mariadb} {disabled} onclick={() => (draft.mariadb = true)}>MariaDB</button>
+            </div>
+          </div>
         {:else}
           <p class="meta description">Start with a plain PHP page. No database or external download required.</p>
         {/if}
@@ -605,6 +621,10 @@
   }
   .release .row {
     gap: 6px;
+  }
+  .database-choice {
+    font-weight: 550;
+    font-size: 0.87rem;
   }
   .destination {
     color: var(--accent-ink);

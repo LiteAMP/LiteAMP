@@ -20,6 +20,10 @@ export const serviceNames = {
 } satisfies Record<ServiceId, string>
 
 export const databases = ['mysql', 'postgresql'] as const
+
+export function serviceName(id: ServiceId, project: Project) {
+  return id === 'mysql' && project.mariadb ? 'MariaDB' : serviceNames[id]
+}
 export const pages = {
   Overview: 'layout-dashboard',
   Projects: 'folders',
@@ -36,7 +40,16 @@ export type Progress = { title: string; services: ServiceId[]; projectId?: strin
 export type Entry = Snapshot['logs'][number]
 export type Status = { label: string; tone?: 'on' | 'warn' | 'busy' }
 
-export function needsRuntime(id: ServiceId, snapshot: Snapshot): boolean {
+export function needsRuntime(id: ServiceId, snapshot: Snapshot, project?: Project): boolean {
+  if (project && id === 'php') return !projectPhp(project, snapshot)
+  if (project && id === 'mysql') {
+    // The live service check refers to the selected project's database engine.
+    // A draft can choose a different engine even while editing that same project.
+    const selected = snapshot.projects.find((p) => p.id === snapshot.selected)
+    if (!!project.mariadb !== !!selected?.mariadb) {
+      return !(project.mariadb ? snapshot.settings.mariadbd : snapshot.settings.mysqld)
+    }
+  }
   return snapshot.services.some((service) => service.id === id && service.missing)
 }
 
@@ -55,10 +68,8 @@ export function phpLabel(project: Project, snapshot: Snapshot) {
 
 export function missingRuntimes(project: Project, snapshot: Snapshot) {
   return snapshot.services
-    .filter(({ id, missing }) =>
-      id === 'php' ? !projectPhp(project, snapshot) : missing && (id === 'apache' || project[id]),
-    )
-    .map(({ id }) => serviceNames[id])
+    .filter(({ id }) => (id === 'apache' || id === 'php' || project[id]) && needsRuntime(id, snapshot, project))
+    .map(({ id }) => serviceName(id, project))
 }
 
 export function activeServices(project: Project, snapshot: Snapshot) {
@@ -220,7 +231,7 @@ export function portConflict(
     ['HTTP', p.port, original?.host === p.host && saved?.port],
     ['HTTPS', p.https && p.httpsPort, original?.host === p.host && original.https && saved?.httpsPort],
     ['SMTP', p.mail && p.mailPort, original?.mail && saved?.mailPort],
-    ['MySQL', p.mysql && mysqlPort, original?.mysql && saved?.mysqlPort],
+    [serviceName('mysql', p), p.mysql && mysqlPort, original?.mysql && saved?.mysqlPort],
     ['PostgreSQL', p.postgresql && postgresPort, original?.postgresql && saved?.postgresPort],
   ] as const) {
     if (!port || port === previous) continue
@@ -329,7 +340,7 @@ export function invalidAddress(p: Project, snapshot: Snapshot, original?: Projec
   if (new Set(ports).size !== ports.length) return 'Give HTTP, HTTPS and SMTP separate ports.'
   const { mysqlPort, postgresPort } = projectPorts(p, snapshot)
   if (!high(mysqlPort) || !high(postgresPort)) return 'Choose database ports from 1024 to 65535.'
-  if (mysqlPort === postgresPort) return 'Choose different ports for MySQL and PostgreSQL.'
+  if (mysqlPort === postgresPort) return `Choose different ports for ${serviceName('mysql', p)} and PostgreSQL.`
   if (ports.includes(mysqlPort) || ports.includes(postgresPort)) {
     return 'A database uses one of these ports. Choose another port.'
   }

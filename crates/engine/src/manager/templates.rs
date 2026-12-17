@@ -122,18 +122,7 @@ impl CreateTemplate {
         if !self.project.id.is_empty() {
             return Err("Templates can only create a new project.".into());
         }
-        let folder = &self.folder;
-        if folder.is_empty()
-            || folder.len() > 64
-            || !folder
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-            || reserved(folder)
-        {
-            return Err(
-                "Choose a folder name with 1–64 letters, numbers, underscores or hyphens.".into(),
-            );
-        }
+        validate_folder(&self.folder)?;
         if self.template == Php {
             return Ok(());
         }
@@ -180,6 +169,21 @@ impl CreateTemplate {
         Ok(())
     }
 }
+fn validate_folder(folder: &str) -> Result<(), String> {
+    if folder.is_empty()
+        || folder.len() > 64
+        || !folder
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        || reserved(folder)
+    {
+        return Err(
+            "Choose a folder name with 1–64 letters, numbers, underscores or hyphens.".into(),
+        );
+    }
+    Ok(())
+}
+
 fn reserved(name: &str) -> bool {
     let base = name
         .split('.')
@@ -195,7 +199,7 @@ fn reserved(name: &str) -> bool {
 
 // rand_bytes(0) uses exactly the requested name and fails atomically on
 // EEXIST. Never adopt or recursively clean an existing folder.
-fn reserve(parent: &Path, name: &str) -> Result<TempDir, String> {
+pub(super) fn reserve(parent: &Path, name: &str) -> Result<TempDir, String> {
     let mut b = Builder::new();
     b.prefix(name).rand_bytes(0);
     #[cfg(unix)]
@@ -573,7 +577,8 @@ fn bootstrap(
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(
-                    "Site setup was interrupted or timed out. Check PHP and MySQL settings.".into(),
+                    "Site setup was interrupted or timed out. Check PHP and database settings."
+                        .into(),
                 );
             }
         }
@@ -608,14 +613,18 @@ impl Manager {
         Ok(format!("{}{path}", self.url()?))
     }
 
-    fn validate_destination(&self, request: &CreateTemplate) -> Result<PathBuf, String> {
-        let parent = Path::new(&request.parent);
-        if !parent.is_absolute() || !parent.is_dir() || request.parent.chars().any(char::is_control)
-        {
+    pub(super) fn project_destination(
+        &self,
+        location: &str,
+        folder: &str,
+    ) -> Result<PathBuf, String> {
+        validate_folder(folder)?;
+        let parent = Path::new(location);
+        if !parent.is_absolute() || !parent.is_dir() || location.chars().any(char::is_control) {
             return Err("Choose an existing local parent folder.".into());
         }
         let base = fs::canonicalize(parent).map_err(err)?;
-        let dest = base.join(&request.folder);
+        let dest = base.join(folder);
         let private = fs::canonicalize(&self.home).map_err(err)?;
         if dest.starts_with(&private) || private.starts_with(&dest) {
             return Err("Choose a folder outside LiteAMP’s private workspace.".into());
@@ -624,7 +633,7 @@ impl Manager {
             let root = fs::canonicalize(&p.root).unwrap_or_else(|_| PathBuf::from(&p.root));
             if dest.starts_with(&root)
                 || root.starts_with(&dest)
-                || parent.join(&request.folder) == Path::new(&p.root)
+                || parent.join(folder) == Path::new(&p.root)
             {
                 return Err("Choose a location separate from your other projects.".into());
             }
@@ -654,7 +663,7 @@ impl Manager {
     ) -> Result<(), String> {
         request.validate()?;
         let template = request.template.select(&self.home, &request.version)?;
-        let parent = self.validate_destination(&request)?;
+        let parent = self.project_destination(&request.parent, &request.folder)?;
         let cms = template.id != Php;
         let mut p = request.project.clone();
         p.id = Uuid::new_v4().simple().to_string();
@@ -685,7 +694,7 @@ impl Manager {
             ("Apache", &settings.httpd, true),
             ("PHP", &settings.php, true),
             ("PHP-FPM", &settings.fpm, cfg!(unix)),
-            ("MySQL", &settings.mysqld, cms),
+            (p.mysql_name(), &settings.mysqld, cms),
         ] {
             if needed && (!Path::new(file).is_absolute() || !Path::new(file).is_file()) {
                 return Err(format!(
@@ -698,7 +707,7 @@ impl Manager {
                 ("HTTP", p.port, true),
                 ("HTTPS", p.https_port, p.https),
                 ("Mail", p.mail_port, p.mail),
-                ("MySQL", settings.mysql_port, cms),
+                (p.mysql_name(), settings.mysql_port, cms),
             ] {
                 if used && !self.router.available(port, &p.host) {
                     return Err(format!(
@@ -1038,7 +1047,7 @@ mod tests {
         r.folder = "safe-123".into();
         assert!(r.validate().is_ok());
         r.parent = w.home.to_string_lossy().into_owned();
-        assert!(w.validate_destination(&r).is_err());
+        assert!(w.project_destination(&r.parent, &r.folder).is_err());
         r.email = "not-an-email".into();
         assert!(r.validate().is_err());
         r.email = "admin@example.test".into();
@@ -1146,8 +1155,17 @@ mod tests {
         }
     }
     fn roundtrip(template: Template) {
+        roundtrip_database(template, false)
+    }
+
+    fn roundtrip_database(template: Template, mariadb: bool) {
         let id = template.id;
         let (tmp, mut w, mut r) = fresh(id);
+        r.project.mariadb = mariadb;
+        if mariadb {
+            // The wizard should work even on a machine without Oracle MySQL.
+            w.cfg.settings.mysqld.clear();
+        }
         r.version = template.version.clone();
         if let Some(dir) = std::env::var_os("LITEAMP_TEMPLATE_ARCHIVES") {
             if id != Php {
@@ -1172,6 +1190,15 @@ mod tests {
         assert_eq!(p.template, Some(id));
         assert!(Path::new(&p.root).starts_with(tmp.path()));
         assert_eq!(p.mysql, id != Php);
+        assert_eq!(p.mariadb, mariadb);
+        if mariadb {
+            assert!(w.snapshot().mysql_initialized);
+            assert!(
+                fs::read_to_string(w.work().join("mysql/data/.liteamp-runtime"))
+                    .unwrap()
+                    .starts_with("mariadb-")
+            );
+        }
         assert!(w.snapshot().mail_running);
         assert_eq!(w.url().unwrap(), p.address());
         assert!(!serde_json::to_string(&w.snapshot())
@@ -1252,6 +1279,16 @@ mod tests {
         }
     }
     #[test]
+    #[ignore = "requires Apache, PHP, MariaDB, the OS credential store and a WordPress archive or Internet access"]
+    fn real_wordpress_mariadb() {
+        roundtrip_database(newest(Wordpress), true);
+    }
+    #[test]
+    #[ignore = "requires Apache, PHP, MariaDB, the OS credential store and a Joomla archive or Internet access"]
+    fn real_joomla_mariadb() {
+        roundtrip_database(newest(Joomla), true);
+    }
+    #[test]
     #[ignore = "requires managed Apache, PHP and MySQL, downloads Joomla unless a test archive is supplied"]
     fn real_joomla() {
         for template in BUILTINS.iter().filter(|t| t.id == Joomla && !t.legacy) {
@@ -1266,6 +1303,111 @@ mod tests {
                 .select(tempfile::tempdir().unwrap().path(), "3.10.12")
                 .unwrap(),
         );
+    }
+    #[test]
+    #[ignore = "requires Apache, PHP, MySQL and the OS credential store"]
+    fn cloned_cms_sites_and_recovery() {
+        for id in [Wordpress, Joomla] {
+            let template = newest(id);
+            eprintln!("Testing {id:?} {}", template.version);
+            let (_tmp, mut w, r) = fresh(id);
+            if let Some(dir) = std::env::var_os("LITEAMP_TEMPLATE_ARCHIVES") {
+                let path = template.archive_path(&w.home);
+                private_dir(path.parent().unwrap()).unwrap();
+                fs::copy(Path::new(&dir).join(path.file_name().unwrap()), &path).unwrap();
+            }
+            let password = r.password.clone();
+            let parent = r.parent.clone();
+            w.create_template(r, &|_| true).unwrap();
+            let source = w.cfg.current().clone();
+            let _source_cleanup = Cleanup(source.id.clone());
+            let mysql = ServiceId::Mysql;
+            let old = w.credentials(mysql).unwrap();
+            w.db_snapshot(mysql, "Installed").unwrap();
+            let db_key = w.db_snapshots(mysql).unwrap().pop().unwrap().id;
+            w.db_restore(mysql, &db_key).unwrap();
+            assert!(w.targets(&source.id).web);
+            assert!(get(&source, "/").contains("Local demo"));
+            let probe = Path::new(&source.root).join("snapshot.txt");
+            fs::write(&probe, "original").unwrap();
+            w.site_snapshot("Working site").unwrap();
+            let first = w.site_snapshots().unwrap().pop().unwrap();
+            assert_eq!(first.databases, ["MySQL"]);
+            fs::write(&probe, "different").unwrap();
+            w.db_query(mysql, "CREATE TABLE temporary_data (n INT)")
+                .unwrap();
+            w.site_restore(&first.id).unwrap();
+            assert_eq!(fs::read(&probe).unwrap(), b"original");
+            assert!(!w
+                .db_tables(mysql)
+                .unwrap()
+                .iter()
+                .any(|t| t == "temporary_data"));
+            assert!(get(&source, "/").contains("Local demo"));
+            let activity = std::sync::Mutex::new(Vec::new());
+            w.clone_site_with_progress(
+                "Copy",
+                &parent,
+                "new-site",
+                "new-site.localhost",
+                &|event| activity.lock().unwrap().push(event),
+            )
+            .unwrap();
+            let copy = w.cfg.current().clone();
+            let _copy_cleanup = Cleanup(copy.id.clone());
+            let events = activity.into_inner().unwrap();
+            let files = events
+                .iter()
+                .filter(|event| event.phase == "copy")
+                .collect::<Vec<_>>();
+            let last = files.last().unwrap();
+            assert_eq!(last.files, last.total_files);
+            assert_eq!(last.bytes, last.total_bytes);
+            assert!(files
+                .windows(2)
+                .all(|pair| pair[0].files <= pair[1].files && pair[0].bytes <= pair[1].bytes));
+            assert!(files.iter().all(|e| !Path::new(&e.folder).is_absolute()));
+            let dump = events.iter().rev().find(|e| e.phase == "export").unwrap();
+            let load = events.iter().rev().find(|e| e.phase == "import").unwrap();
+            assert_eq!(dump.database, "MySQL");
+            assert!(
+                dump.bytes > 0 && dump.bytes == load.total_bytes && load.bytes == load.total_bytes
+            );
+            eprintln!(
+                "Copied {} files in {} progress updates and imported {} SQL bytes",
+                last.files,
+                files.len(),
+                load.bytes
+            );
+            assert!(!w.targets(&copy.id).web);
+            assert!(w.targets(&source.id).web);
+            w.control(Action::Start, None, None).unwrap();
+            let new = w.credentials(mysql).unwrap();
+            assert_ne!(old.port, new.port);
+            assert!(old.password != new.password && old.database != new.database);
+            let file = if id == Wordpress {
+                "wp-config.php"
+            } else {
+                "configuration.php"
+            };
+            let config = fs::read_to_string(Path::new(&copy.root).join(file)).unwrap();
+            assert!(!config.contains(&old.password) && config.contains(&new.password));
+            assert!(get(&copy, "/").contains("Local demo"));
+            if id == Wordpress {
+                check_wordpress_login(&copy, &password);
+            } else {
+                assert!(get(&copy, "/administrator/").contains("password"));
+            }
+            w.db_query(mysql, "CREATE TABLE clone_only (n INT)")
+                .unwrap();
+            w.select(source.id.clone()).unwrap();
+            assert!(!w
+                .db_tables(mysql)
+                .unwrap()
+                .iter()
+                .any(|t| t == "clone_only"));
+            w.stop_all().unwrap();
+        }
     }
     #[test]
     #[ignore = "requires managed Apache and PHP"]

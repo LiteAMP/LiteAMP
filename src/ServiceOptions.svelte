@@ -178,7 +178,7 @@
           {
             key: 'mysqlPort',
             kind: 'number',
-            label: 'Default MySQL port',
+            label: 'Default MySQL / MariaDB port',
             hint: 'Used on 127.0.0.1 unless the project has its own port.',
             min: 1024,
             max: 65535,
@@ -355,7 +355,7 @@
       (field.key === 'mysqlPort' || field.key === 'postgresPort') &&
       settings.mysqlPort === settings.postgresPort
     ) {
-      return 'Choose different ports for MySQL and PostgreSQL.'
+      return 'Choose different ports for MySQL or MariaDB and PostgreSQL.'
     }
     return ''
   }
@@ -402,7 +402,7 @@
     edited: () => void
   } = $props()
 
-  const name = $derived(serviceNames[id])
+  const name = $derived(id === 'mysql' ? 'MySQL / MariaDB' : serviceNames[id])
   const logLabel = $derived(
     'Show the current project’s ' +
       name +
@@ -443,7 +443,9 @@
 
 <div class="section-title service-title">
   <div class="row">
-    <span class="service-logo {id}"><img src="/assets/{id}.svg" alt="" /></span>
+    <span class="service-logo {id}">
+      {#if id === 'mysql'}<Icon name="database" />{:else}<img src="/assets/{id}.svg" alt="" />{/if}
+    </span>
     <h2>{name} settings</h2>
   </div>
   <div class="row wrap">
@@ -462,7 +464,13 @@
   </div>
 </div>
 <div class="meta scope row wrap">
-  <span class="grow">These settings apply to all projects the next time {name} starts.</span>
+  <span class="grow">
+    {#if id === 'mysql'}
+      MySQL and MariaDB share these defaults. Changes take effect when each project’s database restarts.
+    {:else}
+      These settings apply to all projects the next time {name} starts.
+    {/if}
+  </span>
   {#if id === 'apache'}
     <button class="text-btn" onclick={web} {disabled}>
       Project ports and HTTPS<Icon name="chevron-right" size="sm" />

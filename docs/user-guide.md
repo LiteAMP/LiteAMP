@@ -2,7 +2,7 @@
 
 [Overview](../README.md) · [Downloads](https://github.com/LiteAMP/LiteAMP/releases) · [Release guide](releases.md)
 
-LiteAMP can run several local PHP projects at once. Each site can have its own PHP build, MySQL or PostgreSQL database, HTTPS address and test inbox. This guide describes the current source checkout. The published 1.0.0-beta.1 installer supports one running project and a shared PHP version.
+LiteAMP can run several local PHP projects at once. Each site can have its own PHP build, MySQL, MariaDB or PostgreSQL database, HTTPS address and test inbox. This guide describes the current source checkout. The 1.0.0-beta.1 installer supports one running project and a shared PHP version.
 
 [Install](#install-liteamp) · [First site](#run-your-first-site) · [Legacy PHP](#legacy-php-for-joomla-3) · [Templates](#create-a-project-from-a-template) · [Composer](#use-composer) · [Databases](#connect-a-database) · [Local URLs](#local-domains-ports-and-https) · [Mail](#mail-tester) · [Tray](#startup-and-window-behavior) · [Settings](#runtime-settings) · [Extensions](#manage-php-extensions) · [Xdebug](#debug-with-xdebug) · [App updates](#update-liteamp) · [Runtime updates](#update-the-runtimes) · [Troubleshooting](#troubleshooting) · [Build](#build-and-test)
 
@@ -85,7 +85,7 @@ LiteAMP selects the newest listed version by default. Once you start editing, a 
 | [Joomla 5](https://downloads.joomla.org/cms/joomla5) | Newest 5.x release | 8.1 or later |
 | [Joomla 3](https://downloads.joomla.org/cms/joomla3/3-10-12) | 3.10.12 · Legacy | [7.4.4 through 7.4.x](#legacy-php-for-joomla-3) |
 
-All sites need Apache and PHP. For a CMS, install MySQL and enable MySQLi and JSON. Joomla also needs XML, SimpleXML, mbstring and zlib. **PHP starter** creates an editable `index.php` without a database or download.
+All sites need Apache and PHP. For a CMS, install MySQL or MariaDB and enable MySQLi and JSON. Joomla also needs XML, SimpleXML, mbstring and zlib. **PHP starter** creates an editable `index.php` without a database or download.
 
 1. Choose **Add project**, a template and your versions. Enter a name and select an existing parent folder. LiteAMP creates a new folder and refuses to overwrite an existing one.
 2. Review **Domain, ports & HTTPS**. Mail capture is enabled by default for new templates.
@@ -99,7 +99,7 @@ LiteAMP reads the [WordPress update API](https://api.wordpress.org/core/version-
 
 Refreshing the list leaves existing sites unchanged. To update an existing site, back it up and use its CMS dashboard.
 
-Keep `wp-config.php` and `configuration.php` private. They contain the local database password. LiteAMP adds the relevant file to the project's `.gitignore`. If you change the MySQL port, update that file too.
+Keep `wp-config.php` and `configuration.php` private. They contain the local database password. LiteAMP adds the relevant file to the project's `.gitignore`. If you change the database port, update that file too.
 
 ## Use Composer
 
@@ -127,16 +127,65 @@ For interactive prompts, choose **Open terminal**. Type the full command there, 
 
 ## Connect a database
 
-Install MySQL 8+ or PostgreSQL 14+ with its matching client tools. You can enable either or both in **Project settings**. Start the project, open **Databases** and select **Connection** for a running engine. Copy the values or use **Copy .env** and merge the relevant lines into your project's private configuration.
+On Windows, open **Settings → Runtimes** to install MySQL, MariaDB or PostgreSQL. On macOS and Linux, install the server and matching client tools with your package manager. In **Executable paths**, select `mysqld` for MySQL 8+, `mariadbd` for MariaDB 10.6+ or `postgres` for PostgreSQL 14+.
+
+Choose **MySQL** or **MariaDB** in **Project settings** before the first database start. You can run PostgreSQL alongside either one. Once a database has been initialized, its engine is fixed. To switch, export the SQL, create a separate project, check dialect compatibility and import the dump there.
+
+Start the project, open **Databases** and select **Connection** for a running engine. Copy the values or use **Copy .env** and merge the relevant lines into your project's private configuration.
 
 | Engine | Host | Default port | PHP PDO driver |
 | --- | --- | --- | --- |
-| MySQL | `127.0.0.1` | `13306` | `pdo_mysql` |
+| MySQL or MariaDB | `127.0.0.1` | `13306` | `pdo_mysql` |
 | PostgreSQL | `127.0.0.1` | `15432` | `pdo_pgsql` |
 
 Each project has its own data directory and credentials for each engine. Credentials live in the OS credential store. On Linux, unlock a Secret Service provider before starting a database. Keep copied passwords out of source control.
 
-**Remove** takes the project out of the list and keeps its files and data. Adding the same folder again restores its project identity. Back up the database using its own export tools before moving workspaces or changing runtime versions.
+**Remove** takes the project out of the list and keeps its files and data. Adding the same folder again restores its project identity. Export the database before moving workspaces or changing runtime versions.
+
+### Work with data
+
+Open **Databases**, choose the engine and start it. The tools use the project's database account and the command-line clients from that server installation.
+
+| Tab | What you can do |
+| --- | --- |
+| **Tables** | Filter tables and views by name, select one and page through 100 rows at a time. |
+| **SQL editor** | Enter trusted SQL, choose **Run SQL**, review the project name and confirm. Take a snapshot first if you plan to change data. SQL runs directly. The editor accepts 64 KiB of text and displays up to 100 rows, with an 8 MiB client output limit. |
+| **Import & export** | **Export SQL** writes schema and data to a new file. **Import SQL** replaces this project's database. Use a trusted, uncompressed UTF-8 SQL dump for the same engine. |
+| **Snapshots** | Give the current database a name such as **Before plugin update**. Restore it later or delete individual snapshots. You can review saved snapshots while the database is stopped. |
+
+![Tables and a preview of WordPress terms in MariaDB](screenshots/database.png)
+
+An import or database restore pauses the project's web server and saves a safety snapshot. LiteAMP attempts to recover that copy if the operation fails. Close other writers before replacing data and leave the app open until it finishes. On a custom installation, check that the server's folder contains the corresponding client and dump tools. PostgreSQL needs a recent `psql` with restricted mode.
+
+### Save and restore a site
+
+In **Overview** or **Projects**, choose the history icon labeled **Snapshots and cloning**. You can also search for **Snapshots** with **Ctrl+K** or **⌘K**.
+
+Choose **Snapshots** to create a recovery point for this project. Choose **Clone site** to create a separate, runnable project.
+
+1. Choose **Snapshots → New snapshot**, enter a name and save. LiteAMP captures the configured document root, including hidden files and uploads, plus every initialized LiteAMP database for this site. It can start a stopped database temporarily. Other projects keep running.
+2. Before restoring, save work in your editor and pause external writes. Check the file count and database names. Restore replaces the document root and the databases listed in that snapshot. Service settings stay as they are. If you changed ports, check the restored CMS configuration.
+3. Choose **Restore** and confirm. LiteAMP checks the files and SQL dumps and saves **Before site restore** first. You can restore that safety copy to undo the change.
+
+![Full-site snapshot history with file counts and database names](screenshots/site-snapshots.png)
+
+Keep enough free space for the snapshot, the safety copy and a temporary copy during restore. The web server pauses during copying. Large sites can take several minutes. Use separate document roots without symbolic links or junctions. If your web root is `public/`, back up any code and configuration above it separately.
+
+Snapshots are local to the project. They can contain passwords, private keys, customer data and other sensitive files. Keep the workspace private. For an independent backup, save your source files and SQL exports separately. External databases, OS credentials, installed runtimes and the mail inbox are outside the snapshot.
+
+### Clone a site
+
+Open **Snapshots and cloning → Clone site**. Choose a project name, local domain and unused folder outside your other sites. Select **Create clone**. The new project starts out stopped, with its own ports and database credentials. The source keeps its domain aliases and wildcard settings. A `.git` directory inside the document root is copied too, so check the clone's Git remotes before pushing.
+
+![Clone form with a separate local domain and destination folder](screenshots/clone.png)
+
+**How can I tell whether a copy is progressing?** During a clone, snapshot or restore, the progress panel shows the current step, elapsed time and when LiteAMP last observed progress. During file copying, the percentage tracks the file count for that step. A large file can take a while, so watch the byte count too. Database exports show bytes written until the final size is known.
+
+![Cloning a site with file counts, transferred bytes and the current directory](screenshots/clone-progress.png)
+
+If nothing changes for 20 seconds, LiteAMP shows how long it has been waiting. A quiet period can occur while starting a database or waiting for a server to finish importing SQL. Keep the app open until it reports completion or an error.
+
+LiteAMP updates the standard configuration of sites created from its Joomla and WordPress templates. The copied CMS accounts keep their passwords. WordPress gets new salts and new home and site URLs. Joomla gets a new secret and updated temporary and log paths. **Review custom settings before starting the clone**, especially for existing-folder projects. Check `.env`, hard-coded links, plugin settings, external databases, webhooks, payment providers and email delivery.
 
 ## Local domains, ports and HTTPS
 
@@ -243,12 +292,12 @@ Runtime settings apply across the workspace. You can override the PHP build and 
 | --- | --- |
 | Apache | 60 s timeout, 5 s keep-alive, 100 requests per connection, warning-level logs, fallback to `index.php` |
 | PHP | Debug and OPcache off, 256 MB memory, 32 MB per upload, 40 MB POST, 20 files, 30 s execution, 60 s input, 1,000 input variables |
-| MySQL | 32 connections, 28,800 s idle timeout, 32 MB InnoDB pool, 64 MB packets, slow log off, 10,000 ms threshold |
+| MySQL and MariaDB | 32 connections, 28,800 s idle timeout, 32 MB InnoDB pool, 64 MB packets, slow log off, 10,000 ms threshold |
 | PostgreSQL | 32 connections, 32 MB shared buffers, 4 MB work memory, 64 MB maintenance memory, no statement timeout, slow log off |
 
 **PHP debug mode** enables full error reporting and display in LiteAMP's web server. Joomla keeps warnings in the log to protect session headers. To pause execution at a breakpoint, [enable Xdebug](#debug-with-xdebug). Leave space in the [PHP POST limit](https://www.php.net/manual/en/ini.core.php#ini.post-max-size) for multipart form data. LiteAMP sets Apache's request body limit to the same size.
 
-Choose **Show log file** in a service's settings. Apache and PHP share `web/error.log`. MySQL and PostgreSQL each write their own `data/slow.log` when enabled. PostgreSQL uses `-1` to disable slow logging. A threshold of `0` can record every statement on either engine. Logs may contain private data and grow quickly. Turn off diagnostics after troubleshooting.
+Choose **Show log file** in a service's settings. Apache and PHP share `web/error.log`. Each database writes its own `data/slow.log` when enabled. PostgreSQL uses `-1` to disable slow logging. A threshold of `0` can record every statement. Logs may contain private data and grow quickly. Turn off diagnostics after troubleshooting.
 
 ## Manage PHP extensions
 
@@ -295,6 +344,7 @@ The Windows installer includes the app. Runtimes download separately and are sha
 | Apache | 2.4.72 | [Apache Lounge](https://www.apachelounge.com/download/) |
 | PHP | 8.6.0, thread safe | [PHP for Windows](https://downloads.php.net/~windows/releases/releases.json) |
 | MySQL | 26.10.0.1, Innovation | [Oracle MySQL Community](https://dev.mysql.com/downloads/mysql/) |
+| MariaDB | 11.8.10 | [MariaDB Windows x64](https://archive.mariadb.org/mariadb-11.8.10/winx64-packages/) |
 | PostgreSQL | 19.0, EDB build 4 | [EnterpriseDB](https://www.enterprisedb.com/download-postgresql-binaries) |
 
 For Apache and MySQL, [Scoop Main](https://github.com/ScoopInstaller/Main/tree/master/bucket) helps identify releases. Downloads come from the providers. LiteAMP checks size and SHA-256, or Oracle's detached signature for newer MySQL builds. A signing-key change requires an updated LiteAMP key. The updater extracts and validates each build separately before activation. Older builds stay in `runtimes`. Use **Executable paths** to select a compatible version.
@@ -352,6 +402,14 @@ npm run desktop:build
 The Windows executable is `target/release/liteamp.exe`. Run `npm run release:check` to test release tooling and `npm run release:build` to stage a native installer and checksum in `release-output/<version>/<platform>/`. The [release guide](releases.md) covers versioning, platform builds and drafting a release.
 
 ### Optional integration tests
+
+For database and cloning checks, use a temporary test environment with an unlocked OS credential store. Set `LITEAMP_MYSQLD`, `LITEAMP_MARIADBD` and `LITEAMP_POSTGRES` to the respective server executables. The CMS test also uses `LITEAMP_HTTPD` and `LITEAMP_PHP`. Set `LITEAMP_TEMPLATE_ARCHIVES` to a directory of cached official ZIP files for offline CMS tests.
+
+```sh
+cargo test -p liteamp-engine database_tools::tests -- --ignored --test-threads=1
+cargo test -p liteamp-engine two_database_clone_restore_and_rollback -- --ignored
+cargo test -p liteamp-engine cloned_cms_sites_and_recovery -- --ignored
+```
 
 Set absolute executable paths in `LITEAMP_HTTPD`, `LITEAMP_PHP`, `LITEAMP_MYSQLD` and `LITEAMP_POSTGRES`. On macOS and Linux also set `LITEAMP_FPM`. These variables can override runtime discovery for a new workspace.
 

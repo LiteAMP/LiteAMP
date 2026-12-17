@@ -1,10 +1,11 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import { credentials, type Project, type Service, type Credentials } from './api'
-  import { serviceNames, copy, errorText, siteUrl } from './workspace'
+  import { serviceName, copy, errorText, siteUrl } from './workspace'
   import Modal from './Modal.svelte'
   import Icon from './Icon.svelte'
   import Badge from './Badge.svelte'
+  import ServiceLogo from './ServiceLogo.svelte'
 
   let {
     project,
@@ -24,7 +25,7 @@
     restart: () => void
   } = $props()
   const db = $derived(service.id === 'mysql' || service.id === 'postgresql')
-  const name = $derived(serviceNames[service.id])
+  const name = $derived(serviceName(service.id, project))
   const missing = $derived(service.missing)
   let connection = $state.raw<Credentials>()
   let revealed = $state(false)
@@ -66,7 +67,7 @@
 
 <Modal title={name + (db ? ' connection' : ' details')} {dismiss}>
   <div class="row">
-    <span class="service-logo {service.id}"><img src="/assets/{service.id}.svg" alt="" /></span>
+    <ServiceLogo {project} id={service.id} />
     <strong class="grow">{name} {service.version}</strong>
     <Badge
       label={service.running ? 'Running' : missing ? 'Missing' : 'Stopped'}

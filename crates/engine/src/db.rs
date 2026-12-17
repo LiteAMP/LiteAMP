@@ -20,7 +20,9 @@ pub enum Engine {
 
 pub struct DbConfig<'a> {
     pub engine: Engine,
-    /// Path to mysqld or postgres. Companion tools come from the same installation.
+    /// Require MariaDB for this MySQL-compatible slot instead of Oracle MySQL.
+    pub mariadb: bool,
+    /// Path to mysqld, mariadbd or postgres. Use companion tools from the same install.
     pub binary: &'a Path,
     pub work: &'a Path,
     pub port: u16,
@@ -35,6 +37,8 @@ pub struct DbConfig<'a> {
 pub struct DbServer {
     child: Child,
     engine: Engine,
+    #[cfg(windows)]
+    mariadb: bool,
     data: PathBuf,
     control: Option<PathBuf>,
     // Kept across both initialization and normal operation.
@@ -47,24 +51,31 @@ fn io_error(error: io::Error) -> String {
 
 // MySQL may upgrade metadata on startup. Allow forward patches on the same
 // release series, but never reopen an upgraded data directory with older code.
-fn mysql_release(marker: &str) -> Option<(u32, u32, u32)> {
-    let mut parts = marker.strip_prefix("mysql-")?.split('.');
+fn mysql_release(marker: &str) -> Option<(&str, u32, u32, u32)> {
+    let (engine, release) = marker.split_once('-')?;
+    let mut parts = release.split('.');
     let version = (
+        engine,
         parts.next()?.parse().ok()?,
         parts.next()?.parse().ok()?,
         parts.next()?.parse().ok()?,
     );
-    (parts.next().is_none() && version.0 >= 8).then_some(version)
+    let supported = match engine {
+        "mysql" => version.1 >= 8,
+        "mariadb" => (version.1, version.2) >= (10, 6),
+        _ => false,
+    };
+    (parts.next().is_none() && supported).then_some(version)
 }
 
 pub(crate) fn compatible_runtime(previous: &str, current: &str) -> bool {
     match (mysql_release(previous), mysql_release(current)) {
-        (Some((a, b, old)), Some((x, y, new))) => (a, b) == (x, y) && old <= new,
+        (Some((e, a, b, old)), Some((f, x, y, new))) => (e, a, b) == (f, x, y) && old <= new,
         _ => current.starts_with("postgres-") && previous == current,
     }
 }
 
-fn command(executable: &Path, directory: &Path) -> Command {
+pub(crate) fn command(executable: &Path, directory: &Path) -> Command {
     let mut cmd = Command::new(executable);
     cmd.current_dir(directory)
         .stdin(Stdio::null())
@@ -73,7 +84,7 @@ fn command(executable: &Path, directory: &Path) -> Command {
     // In particular, PGHOSTADDR and PGSERVICE can override connection routing.
     for (key, _) in std::env::vars_os() {
         let name = key.to_string_lossy().to_ascii_uppercase();
-        if name.starts_with("PG") || name.starts_with("MYSQL") {
+        if name.starts_with("PG") || name.starts_with("MYSQL") || name.starts_with("MARIADB") {
             cmd.env_remove(key);
         }
     }
@@ -86,7 +97,7 @@ fn command(executable: &Path, directory: &Path) -> Command {
 }
 
 // Some distributions install the server in sbin and clients in the adjacent bin.
-fn sibling(binary: &Path, name: &str) -> Result<PathBuf, String> {
+pub(crate) fn sibling(binary: &Path, name: &str) -> Result<PathBuf, String> {
     let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     let dir = binary.parent().ok_or("Invalid database executable path.")?;
     let mut path = dir.join(&file);
@@ -103,7 +114,7 @@ fn sibling(binary: &Path, name: &str) -> Result<PathBuf, String> {
 
 // Client programs need a password file. NamedTempFile is mode 0600 on Unix
 // and lives in the user's private app directory on Windows. Drop removes it.
-fn private_file(work: &Path, contents: &str) -> Result<tempfile::NamedTempFile, String> {
+pub(crate) fn private_file(work: &Path, contents: &str) -> Result<tempfile::NamedTempFile, String> {
     let mut file = tempfile::Builder::new()
         .prefix(".auth-")
         .tempfile_in(work)
@@ -114,6 +125,10 @@ fn private_file(work: &Path, contents: &str) -> Result<tempfile::NamedTempFile, 
 }
 
 impl DbConfig<'_> {
+    fn mysql_client(&self) -> Result<PathBuf, String> {
+        sibling(self.binary, if self.mariadb { "mariadb" } else { "mysql" })
+    }
+
     fn validate(&self) -> Result<(), String> {
         if !self.binary.is_absolute() || !self.binary.is_file() || !self.work.is_absolute() {
             return Err("Choose an installed database server executable.".into());
@@ -162,13 +177,13 @@ impl DbConfig<'_> {
             .map_err(io_error)?;
         let text = String::from_utf8_lossy(&output.stdout);
         let version = match self.engine {
-            Engine::MySql if !text.contains("MariaDB") => text
+            Engine::MySql => text
                 .split_once("Ver ")
                 .and_then(|(_, rest)| rest.split_whitespace().next()),
             Engine::Postgres if text.contains("PostgreSQL") => text.split_whitespace().nth(2),
             _ => None,
         }
-        .ok_or("Could not identify the server version. Choose MySQL 8+ or PostgreSQL 14+.")?;
+        .ok_or("Could not identify the server version. Choose MySQL 8+, MariaDB 10.6+ or PostgreSQL 14+.")?;
         let major = version
             .split('.')
             .next()
@@ -176,8 +191,12 @@ impl DbConfig<'_> {
             .unwrap_or_default();
         match self.engine {
             Engine::MySql => {
-                let marker = format!("mysql-{}", version.split('-').next().unwrap());
-                mysql_release(&marker).ok_or("Use MySQL 8 or later.")?;
+                if self.mariadb != version.contains("MariaDB") {
+                    return Err("The executable does not match this project's database engine. Check the MySQL and MariaDB paths in Settings.".into());
+                }
+                let family = if self.mariadb { "mariadb" } else { "mysql" };
+                let marker = format!("{family}-{}", version.split('-').next().unwrap());
+                mysql_release(&marker).ok_or("Use MySQL 8+ or MariaDB 10.6+.")?;
                 Ok(marker)
             }
             Engine::Postgres if major >= 14 => Ok(format!("postgres-{major}")),
@@ -185,12 +204,22 @@ impl DbConfig<'_> {
         }
     }
 
-    fn mysql_command(&self, data: &Path, opts: MysqlOptions) -> Result<Command, String> {
-        let base = self
-            .binary
+    fn mysql_base(&self) -> Result<PathBuf, String> {
+        // A Homebrew prefix may contain symlinks to several package roots.
+        // Use the server's actual support files for both install and startup.
+        #[cfg(unix)]
+        let binary = fs::canonicalize(self.binary).map_err(io_error)?;
+        #[cfg(windows)]
+        let binary = self.binary;
+        binary
             .parent()
             .and_then(Path::parent)
-            .ok_or("Invalid MySQL installation path.")?;
+            .map(Path::to_path_buf)
+            .ok_or_else(|| "Invalid database installation path.".into())
+    }
+
+    fn mysql_command(&self, data: &Path, opts: MysqlOptions) -> Result<Command, String> {
+        let base = self.mysql_base()?;
         let mut cmd = command(self.binary, self.work);
         cmd.arg("--no-defaults")
             .arg(format!("--basedir={}", base.display()))
@@ -216,16 +245,27 @@ impl DbConfig<'_> {
             .args([
                 "--bind-address=127.0.0.1",
                 "--skip-name-resolve",
-                "--mysqlx=0",
-                "--secure-file-priv=NULL",
                 "--skip-log-bin",
                 "--performance-schema=OFF",
                 "--pid-file=liteamp.pid",
+            ]);
+        if self.mariadb {
+            // MariaDB interprets NULL as a directory name. The application user
+            // has no FILE privilege and the client cannot use LOCAL INFILE.
+            cmd.arg("--local-infile=0")
+                .arg(format!("--secure-file-priv={}", self.work.display()));
+        } else {
+            cmd.args([
+                "--mysqlx=0",
+                "--secure-file-priv=NULL",
                 "--persisted-globals-load=OFF",
             ]);
+            #[cfg(windows)]
+            cmd.arg("--no-monitor");
+        }
         // Keep the server PID identical to our process handle, including on Windows.
         #[cfg(windows)]
-        cmd.args(["--no-monitor", "--console"]);
+        cmd.arg("--console");
         #[cfg(unix)]
         cmd.arg("--socket=liteamp.sock");
         Ok(cmd)
@@ -268,6 +308,47 @@ impl DbConfig<'_> {
         Ok(cmd)
     }
 
+    fn init_mariadb(&self, data: &Path) -> Result<std::process::ExitStatus, String> {
+        let mut install = command(&sibling(self.binary, "mariadb-install-db")?, self.work);
+        // Windows has its own installer. Without --service it only creates
+        // system tables in staging. Do not pass a password on the command line.
+        #[cfg(unix)]
+        install
+            .args([
+                "--no-defaults",
+                "--auth-root-authentication-method=normal",
+                "--skip-test-db",
+            ])
+            .arg(format!("--basedir={}", self.mysql_base()?.display()));
+        let status = install
+            .arg(format!("--datadir={}", data.display()))
+            .status()
+            .map_err(io_error)?;
+        if !status.success() {
+            return Ok(status);
+        }
+        // Revoke anonymous and network root accounts, set a private root
+        // password and grant project privileges before opening any listener.
+        // Bootstrap errors discard staging and are never logged with the SQL.
+        let mut bootstrap = self
+            .mysql_command(data, MysqlOptions::default())?
+            .args(["--bootstrap", "--skip-networking"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .map_err(io_error)?;
+        let sql = format!(
+            "DELETE FROM mysql.global_priv WHERE User = '' OR (User='root' AND Host <> 'localhost');\n\
+             DELETE FROM mysql.db WHERE User = '';\n\
+             DROP DATABASE IF EXISTS test;\n\
+             FLUSH PRIVILEGES;\n{}",
+            self.mysql_setup()
+        );
+        let sent = bootstrap.stdin.take().unwrap().write_all(sql.as_bytes());
+        let status = bootstrap.wait().map_err(io_error)?;
+        sent.map_err(io_error)?;
+        Ok(status)
+    }
+
     fn init(&self, data: &Path, version: &str) -> Result<(), String> {
         if data.try_exists().map_err(io_error)? {
             if !data.symlink_metadata().map_err(io_error)?.is_dir()
@@ -284,6 +365,7 @@ impl DbConfig<'_> {
             .tempdir_in(self.work)
             .map_err(io_error)?;
         let status = match self.engine {
+            Engine::MySql if self.mariadb => Ok(self.init_mariadb(staging.path())?),
             Engine::MySql => {
                 // --initialize generates an expired random root password. Do not
                 // forward the initialization output, which contains that secret.
@@ -335,7 +417,7 @@ impl DbConfig<'_> {
         );
         // Never include the initial account setup in the slow log, even when
         // the project wants to log queries with a zero-millisecond threshold.
-        if self.mysql_options.slow_query_log {
+        if !self.mariadb && self.mysql_options.slow_query_log {
             sql.push_str("SET GLOBAL slow_query_log = ON;\n");
         }
         sql
@@ -363,7 +445,7 @@ impl DbConfig<'_> {
         match self.engine {
             Engine::MySql => {
                 secret = private_file(self.work, &format!("[client]\npassword={password}\n"))?;
-                cmd = command(&sibling(self.binary, "mysql")?, self.work);
+                cmd = command(&self.mysql_client()?, self.work);
                 cmd.arg(format!("--defaults-file={}", secret.path().display()))
                     .env("MYSQL_TEST_LOGIN_FILE", self.work.join(".no-login-file"))
                     .arg(format!("--port={}", self.port))
@@ -442,7 +524,7 @@ impl DbServer {
             .map_err(|_| "This database is already managed by another LiteAMP instance.")?;
         let control = match config.engine {
             Engine::MySql => {
-                sibling(config.binary, "mysql")?;
+                config.mysql_client()?;
                 None
             }
             Engine::Postgres => {
@@ -460,6 +542,7 @@ impl DbServer {
         let init_file;
         let mut cmd = match config.engine {
             Engine::MySql => {
+                let setup = setup && !config.mariadb;
                 let mut opts = config.mysql_options;
                 if setup {
                     opts.slow_query_log = false;
@@ -476,6 +559,8 @@ impl DbServer {
         drop(reservation);
         let mut server = Self {
             engine: config.engine,
+            #[cfg(windows)]
+            mariadb: config.mariadb,
             data,
             child: cmd.spawn().map_err(io_error)?,
             control,
@@ -598,7 +683,9 @@ impl DbServer {
         };
         // --no-monitor gives this mysqld its own shutdown event, keyed by the
         // live child handle's PID. This never targets a localhost service by port.
-        let name: Vec<_> = format!("MYSQLShutdown{}\0", self.child.id())
+        // The two engines use different, case-sensitive Windows event names.
+        let prefix = if self.mariadb { "MySQL" } else { "MYSQL" };
+        let name: Vec<_> = format!("{prefix}Shutdown{}\0", self.child.id())
             .encode_utf16()
             .collect();
         unsafe {
@@ -646,6 +733,10 @@ mod tests {
     fn permits_only_compatible_patches() {
         assert!(compatible_runtime("mysql-26.10.0", "mysql-26.10.1"));
         assert!(compatible_runtime("mysql-9.7.4", "mysql-9.7.10"));
+        assert!(compatible_runtime("mariadb-11.8.2", "mariadb-11.8.10"));
+        assert!(!compatible_runtime("mariadb-11.8.10", "mariadb-11.8.2"));
+        assert!(!compatible_runtime("mariadb-11.8.10", "mysql-11.8.10"));
+        assert!(!compatible_runtime("mysql-11.8.10", "mariadb-11.8.10"));
         assert!(!compatible_runtime("mysql-9.7.10", "mysql-9.7.4"));
         assert!(!compatible_runtime("mysql-9.7.4", "mysql-26.10.0"));
         assert!(!compatible_runtime("mysql-9.6.0", "mysql-9.7.0"));
@@ -660,6 +751,7 @@ mod tests {
         let (password, admin_password) = secrets();
         let mut config = DbConfig {
             engine: Engine::MySql,
+            mariadb: false,
             binary: &std::env::current_exe().unwrap(),
             work: scratch.path(),
             port: 3307,
@@ -703,6 +795,7 @@ mod tests {
         let (password, admin_password) = secrets();
         let config = DbConfig {
             engine: Engine::Postgres,
+            mariadb: false,
             binary: &std::env::current_exe().unwrap(),
             work: scratch.path(),
             port: free_port(),
@@ -723,6 +816,11 @@ mod tests {
     }
 
     #[test]
+    fn mariadb_round_trip() {
+        round_trip(Engine::MySql, "LITEAMP_MARIADBD")
+    }
+
+    #[test]
     fn postgres_round_trip() {
         round_trip(Engine::Postgres, "LITEAMP_POSTGRES")
     }
@@ -739,6 +837,7 @@ mod tests {
         let port = free_port();
         let config = || DbConfig {
             engine,
+            mariadb: name == "LITEAMP_MARIADBD",
             binary: Path::new(&bin),
             work: scratch.path(),
             port,
@@ -769,7 +868,7 @@ mod tests {
         let (settings, custom, defaults, probe) = match engine {
             Engine::MySql => (
                 "SELECT CONCAT_WS(',', @@max_connections, @@innodb_buffer_pool_size DIV 1048576, \
-                 @@max_allowed_packet DIV 1048576, @@wait_timeout, @@slow_query_log, \
+                 @@max_allowed_packet DIV 1048576, @@wait_timeout, @@slow_query_log + 0, \
                  ROUND(@@long_query_time * 1000));\n",
                 "45,64,12,127,1,0",
                 "32,32,64,28800,0,10000",
@@ -790,6 +889,24 @@ mod tests {
         let mut server = DbServer::start(first).unwrap();
         assert!(server.is_running());
         assert!(DbServer::start(config()).is_err());
+        if config().mariadb {
+            let mut wrong_engine = config();
+            wrong_engine.mariadb = false;
+            assert!(wrong_engine.version().is_err());
+            assert!(config()
+                .query(false, "SELECT * FROM mysql.global_priv;\n")
+                .is_err());
+            for user in ["root", "anonymous_test"] {
+                let status = command(&config().mysql_client().unwrap(), scratch.path())
+                    .args(["--no-defaults", "--protocol=TCP", "--host=127.0.0.1"])
+                    .arg(format!("--port={port}"))
+                    .arg(format!("--user={user}"))
+                    .arg("--execute=SELECT 1")
+                    .status()
+                    .unwrap();
+                assert!(!status.success(), "Passwordless {user} must be disabled");
+            }
+        }
         assert_eq!(config().query(false, settings).unwrap(), custom);
         config().query(false, probe).unwrap();
         config().query(false,

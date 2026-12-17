@@ -34,9 +34,33 @@ fn project(manager: &Manager) -> Project {
         mail: false,
         mail_port: 1025,
         mysql: true,
+        mariadb: false,
         postgresql: true,
         pinned: true,
     }
+}
+
+#[test]
+fn project_mariadb_switch_preserves_existing_data() {
+    let (_scratch, mut manager) = workspace();
+    let mut p = project(&manager);
+    p.mariadb = true;
+    let mut settings = manager.cfg.settings.clone();
+    settings.mysqld = "mysql".into();
+    settings.mariadbd = "mariadb".into();
+    assert_eq!(p.settings(&settings).mysqld, "mariadb");
+    assert_eq!(settings.mysqld, "mysql");
+    manager.save_project(p).unwrap();
+    let mut saved = manager.cfg.current().clone();
+    let data = manager
+        .home
+        .join("projects")
+        .join(&saved.id)
+        .join("mysql/data");
+    fs::create_dir_all(&data).unwrap();
+    saved.mariadb = false;
+    assert!(manager.save_project(saved).unwrap_err().contains("MariaDB"));
+    assert!(manager.cfg.current().mariadb);
 }
 
 #[test]

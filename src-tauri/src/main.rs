@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod composer;
+mod data_tools;
 mod startup;
 mod tray;
 mod updates;
@@ -719,6 +720,20 @@ fn main() {
             composer::run_composer,
             composer::cancel_composer,
             composer::composer_terminal,
+            data_tools::db_tables,
+            data_tools::db_preview,
+            data_tools::db_query,
+            data_tools::db_export,
+            data_tools::db_import,
+            data_tools::db_snapshots,
+            data_tools::db_snapshot,
+            data_tools::db_restore,
+            data_tools::db_delete_snapshot,
+            data_tools::site_snapshots,
+            data_tools::site_snapshot,
+            data_tools::site_restore,
+            data_tools::site_delete_snapshot,
+            data_tools::clone_site,
             php_extensions,
             install_xdebug,
             save_php_extensions,

@@ -20,6 +20,8 @@ pub mod sendmail;
 mod tls;
 pub use tls::SecurityInfo;
 mod manager;
+pub use manager::database_tools::{DatabaseSnapshot, QueryResult};
+pub use manager::site_tools::{SiteProgress, SiteSnapshot};
 pub use manager::templates::{
     refresh_template_catalog, template_catalog, CreateTemplate, TemplateCatalog, TemplateId,
     TemplateProgress,

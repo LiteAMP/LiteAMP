@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { Project, Snapshot } from './api'
   import { untrack } from 'svelte'
-  import { projectPorts, suggestedDatabasePorts } from './workspace'
+  import { needsRuntime, projectPorts, serviceName, suggestedDatabasePorts } from './workspace'
   import Icon from './Icon.svelte'
 
   let {
@@ -21,6 +21,8 @@
   } = $props()
 
   const current = $derived(projectPorts(draft, snapshot))
+  const engine = $derived(serviceName('mysql', draft))
+  const initialized = $derived(project.id === snapshot.selected && snapshot.mysqlInitialized)
   const previous = $derived(projectPorts(project, snapshot))
   const changed = $derived(
     project.id &&
@@ -38,6 +40,20 @@
 
 <div class="database-ports">
   {#if !expanded}
+    {#if draft.mysql && !initialized}
+      <div class="row wrap engine">
+        <span id="engine-label">Database engine</span>
+        <div class="tabs" role="group" aria-labelledby="engine-label">
+          <button type="button" aria-pressed={!draft.mariadb} {disabled} onclick={() => (draft.mariadb = false)}>MySQL</button>
+          <button type="button" aria-pressed={!!draft.mariadb} {disabled} onclick={() => (draft.mariadb = true)}>MariaDB</button>
+        </div>
+      </div>
+      {#if needsRuntime('mysql', snapshot, draft)}
+        <small>Set up {engine} in Settings → Runtimes before starting this project.</small>
+      {:else}
+        <small>Once the database is created, this project stays on {engine}.</small>
+      {/if}
+    {/if}
     <button
       class="row meta"
       type="button"
@@ -47,7 +63,7 @@
     >
       <Icon name={open ? 'chevron-down' : 'chevron-right'} size="sm" />
       Database ports
-      {#if draft.mysql}<span>MySQL {current.mysqlPort}</span>{/if}
+      {#if draft.mysql}<span>{engine} {current.mysqlPort}</span>{/if}
       {#if draft.postgresql}<span>PostgreSQL {current.postgresPort}</span>{/if}
     </button>
   {/if}
@@ -55,7 +71,7 @@
     <div class="port-fields">
       {#if draft.mysql}
         <label class="field">
-          MySQL port
+          {engine} port
           <input
             type="number"
             min="1024"
@@ -104,6 +120,14 @@
   .row span {
     color: var(--muted);
     font-weight: 430;
+  }
+  .engine {
+    justify-content: space-between;
+    font-size: 0.87rem;
+  }
+  .engine span {
+    color: var(--ink);
+    font-weight: 550;
   }
   .port-fields {
     display: flex;

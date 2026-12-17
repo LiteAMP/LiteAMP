@@ -200,6 +200,38 @@ fn postgres() -> Result<(String, String, String), String> {
     Ok((version.into(), url, hash))
 }
 
+// Keep updates on a single LTS branch. Never select a newer major for an
+// existing data directory, and never follow a download URL from the JSON.
+pub(crate) fn mariadb() -> Result<Release, String> {
+    let releases = json("https://downloads.mariadb.org/rest-api/mariadb/11.8/")?;
+    sized_release(ServiceId::Mysql, mariadb_archive(&releases)?)
+}
+
+fn mariadb_archive(list: &Value) -> Result<Metadata, String> {
+    let (version, entry) = list["releases"]
+        .as_object()
+        .ok_or("Missing MariaDB releases.")?
+        .iter()
+        .filter_map(|(version, entry)| {
+            let patch = number(version.strip_prefix("11.8.")?)?;
+            Some((patch, version, entry))
+        })
+        .max_by_key(|(patch, _, _)| *patch)
+        .map(|(_, version, entry)| (version, entry))
+        .ok_or("No stable MariaDB 11.8 release found.")?;
+    let file = format!("mariadb-{version}-winx64.zip");
+    let hash = entry["files"]
+        .as_array()
+        .and_then(|files| files.iter().find(|item| item["file_name"] == file))
+        .and_then(|item| item["checksum"]["sha256sum"].as_str())
+        .ok_or("Missing MariaDB Windows archive checksum.")?;
+    Ok((
+        version.clone(),
+        format!("https://archive.mariadb.org/mariadb-{version}/winx64-packages/{file}"),
+        sha256(hash)?,
+    ))
+}
+
 fn mysql() -> Result<(String, String, String), String> {
     // Scoop publishes the MSI, so only use its version to locate Oracle's ZIP.
     let manifest = json(&format!("{SCOOP}/mysql.json"))?;
@@ -265,6 +297,26 @@ mod tests {
             .map(|r| r.0)
             .collect();
         assert_eq!(versions, ["8.5.2", "8.4.11"]);
+    }
+
+    #[test]
+    fn mariadb_updates_stay_on_lts_and_require_a_verified_archive() {
+        let mut list = serde_json::json!({"releases": {
+            "11.8.9": {},
+            "11.8.10": {"files": [{
+                "file_name": "mariadb-11.8.10-winx64.zip",
+                "file_download_url": "https://example.invalid/not-a-runtime.zip",
+                "checksum": {"sha256sum": "CD".repeat(32)}
+            }]},
+            "11.8.11-rc": {},
+            "12.1.2": {}
+        }});
+        let (version, url, hash) = mariadb_archive(&list).unwrap();
+        assert_eq!(version, "11.8.10");
+        assert_eq!(url, "https://archive.mariadb.org/mariadb-11.8.10/winx64-packages/mariadb-11.8.10-winx64.zip");
+        assert_eq!(hash, "cd".repeat(32));
+        list["releases"]["11.8.10"]["files"][0]["checksum"]["sha256sum"] = "".into();
+        assert!(mariadb_archive(&list).is_err());
     }
 
     #[test]

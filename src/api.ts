@@ -31,6 +31,7 @@ export const chooseXdebug = () => invoke<string | null>('choose_xdebug')
 export const testXdebug = (port: number) => invoke<boolean>('test_xdebug', { port })
 export type RunningProject = { id: string; web: boolean; mysql: boolean; postgresql: boolean }
 export type Project = {
+  mariadb?: boolean
   phpRuntime?: PhpRuntime | null
   mysqlPort?: number | null
   postgresPort?: number | null
@@ -132,6 +133,7 @@ export type Settings = {
   php: string
   fpm: string
   mysqld: string
+  mariadbd: string
   postgres: string
   mysqlPort: number
   postgresPort: number
@@ -165,6 +167,7 @@ export type Service = {
   issue: string | null
 }
 export type Snapshot = {
+  mysqlInitialized?: boolean
   discoveryRoot: string
   runningProjects: RunningProject[]
   phpVersions: PhpVersion[]
@@ -193,6 +196,7 @@ export type Credentials = {
 type Destination = 'overview' | 'logs' | 'settings' | 'mail' | SettingsSection
 export type Notice = 'changed' | 'close' | 'busy' | Destination
 export type RuntimePackage = {
+  mariadb?: boolean
   phpReleases?: { version: string; size: number; installed: boolean }[]
   id: ServiceId
   installed: string | null

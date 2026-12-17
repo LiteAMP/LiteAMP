@@ -8,6 +8,7 @@ license = "MIT"
 base64 = "0.22"
 ring = "0.17"
 httparse = "1"
+quick-xml = "0.42"
 rustls = { version = "0.23", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["rt", "net", "io-util", "time", "sync"] }
 serde = { version = "1", features = ["derive"] }

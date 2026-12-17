@@ -6,7 +6,7 @@
   import {
     activeServices,
     copy,
-    databases,
+    serviceName,
     errorText,
     needsRuntime,
     newProject,
@@ -40,6 +40,7 @@
   type View =
     | { kind: 'keys' | 'close' | 'switch' | 'pins' | 'about' | 'search' | 'stopWeb' | 'stopAll' }
     | { kind: 'created'; id: string }
+    | { kind: 'siteTools'; project: Project }
     | {
         kind: 'remove' | 'edit'
         project: Project
@@ -80,7 +81,8 @@
   const pending = $derived(task ?? (remoteBusy ? { title: 'Updating', services: [] } : null))
   let updateAvailable = $state(false)
   let updatingApp = $state(false)
-  const disabled = $derived(!!pending || updatingApp)
+  let dataBusy = $state(false)
+  const disabled = $derived(!!pending || updatingApp || dataBusy)
   const activeCount = $derived(workspace?.runningProjects.length ?? 0)
   const running = $derived(activeCount > 0)
   const current = $derived(workspace?.projects.find((p) => p.id === workspace?.selected))
@@ -88,6 +90,7 @@
   let discoveryOpen = $state(false)
   let composerModule = $state.raw<Promise<typeof import('./Composer.svelte')>>()
   let composerBusy = $state(false)
+  const databaseModule = $derived(page === 'Databases' ? import('./DatabaseTools.svelte') : undefined)
   $effect(() => {
     if (page === 'Composer') composerModule ??= import('./Composer.svelte')
   })
@@ -138,6 +141,7 @@
   }
 
   function show(next: View) {
+    if (dataBusy) return
     query = ''
     mobileNav = false
     error = ''
@@ -145,6 +149,7 @@
   }
 
   function go(destination: Page, target: SettingsSection = settingsEdited ? section : 'general') {
+    if (dataBusy) return
     dismiss()
     mobileNav = false
     if (tray) {
@@ -177,13 +182,13 @@
 
   // Never let an earlier read replace the result of a later operation.
   async function refresh(force = false) {
-    if (task && !force) return
+    if ((task || dataBusy) && !force) return
     const id = ++refreshId
     try {
       const snapshot = await api.snapshot()
       if (id !== refreshId) return
       if (
-        (view?.kind === 'details' || view?.kind === 'created' || view?.kind === 'stopWeb') &&
+        (view?.kind === 'details' || view?.kind === 'siteTools' || view?.kind === 'created' || view?.kind === 'stopWeb') &&
         snapshot.selected !== workspace?.selected
       )
         dismiss()
@@ -381,6 +386,13 @@
     run(service.running ? 'stop' : 'start', service.id)
   }
 
+  function openTools(project: Project) {
+    if (disabled) return
+    const open = () => show({ kind: 'siteTools', project })
+    if (current?.id === project.id) open()
+    else void update('Switching', () => api.selectProject(project.id), open)
+  }
+
   function select(project: Project) {
     if (disabled) return
     const destination = page === 'Composer' && (!view || view.kind === 'switch') ? 'Composer' : 'Overview'
@@ -456,7 +468,7 @@
     await update(
       'Installing',
       () => api.installPackage(id, version),
-      () => notify([serviceNames[id], version, 'installed'].filter(Boolean).join(' ')),
+      () => notify(version === 'mariadb' ? 'MariaDB installed' : [serviceNames[id], version, 'installed'].filter(Boolean).join(' ')),
       { services: [id] },
     )
   }
@@ -467,6 +479,7 @@
       void request(api.hideWindow)
       return
     }
+    if (dataBusy) return notify('Wait for the current operation to finish.')
     if (view?.kind === 'close') return
     rememberTray = false
     if (running || disabled || settingsEdited || composerBusy) show({ kind: 'close' })
@@ -496,7 +509,7 @@
   }
 
   function keydown(event: KeyboardEvent) {
-    if (view || !workspace || document.querySelector('dialog[open]')) return
+    if (dataBusy || view || !workspace || document.querySelector('dialog[open]')) return
     const key =
       event.altKey && event.code.startsWith('Key')
         ? event.code.slice(3).toLowerCase()
@@ -544,7 +557,7 @@
     ['php', 'PHP settings', 'debug memory limit upload post input timeout opcache errors'],
     ['extensions', 'PHP extensions', 'enable disable modules curl zip gd intl mbstring mysqli pdo'],
     ['xdebug', 'Xdebug', 'php step debugger breakpoints ide phpstorm vs code trigger'],
-    ['mysql', 'MySQL settings', 'database port slow query packet buffer pool connections'],
+    ['mysql', 'MySQL / MariaDB settings', 'database port slow query packet buffer pool connections'],
     ['postgresql', 'PostgreSQL settings', 'postgres database port slow query memory buffers connections'],
   ] as const
   const actions = $derived(
@@ -557,7 +570,7 @@
         run: () => select(project),
       })),
       ...(workspace?.services ?? []).map(({ id }) => ({
-        label: serviceNames[id],
+        label: current ? serviceName(id, current) : serviceNames[id],
         type: 'Service',
         icon: 'server',
         run: () => show({ kind: 'details', id }),
@@ -566,7 +579,12 @@
         label: name,
         type: 'Page',
         icon: pages[name],
-        address: name === 'Composer' ? 'php dependencies install update require packages autoload audit' : '',
+        address:
+          name === 'Composer'
+            ? 'php dependencies install update require packages autoload audit'
+            : name === 'Databases'
+              ? 'sql tables import export restore snapshot mysql mariadb postgresql'
+              : '',
         run: () => go(name),
       })),
       ...preferences.map(([target, label, address]) => ({
@@ -581,6 +599,13 @@
           } else go('Settings', target)
         },
       })),
+      {
+        label: 'Snapshots and cloning',
+        type: 'Projects',
+        address: 'copy clone site restore backup',
+        icon: 'history',
+        run: () => current && openTools(current),
+      },
       {
         label: 'Discover projects',
         type: 'Projects',
@@ -631,6 +656,7 @@
     snapshot={data}
     {project}
     {tray}
+    openTools={tray ? undefined : openTools}
     {pending}
     setup={() => go('Settings', 'runtimes')}
     setupWeb={() => go('Settings', 'web')}
@@ -858,62 +884,25 @@
           {pin}
           {editPhp}
           {runProject}
+          {openTools}
           edit={(project) => show({ kind: 'edit', project })}
           stopAll={() => stopAll()}
         />
-      {:else if page === 'Databases'}
-        <p class="subhead break">Manage database connections for <strong>{project.name}</strong>.</p>
-        <div class="panel">
-          {#each databases as id}
-            {@const service = data.services.find((s) => s.id === id)}
-            {@const missing = needsRuntime(id, data)}
-            {#if service}
-              <div class="item">
-                <span class="service-logo {id}"><img src="/assets/{id}.svg" alt="" /></span>
-                <div class="grow">
-                  <h3>{serviceNames[id]}</h3>
-                  <div class="meta">
-                    127.0.0.1:{service.port} · {service.running
-                      ? 'Running'
-                      : missing
-                        ? 'Missing'
-                        : service.issue
-                          ? 'Check port'
-                          : 'Stopped'}
-                  </div>
-                  <div class="meta">
-                    {project[id] ? 'Starts with the project' : 'Start to include in this project'}
-                  </div>
-                </div>
-                <div class="row">
-                  <button class="btn" onclick={() => show({ kind: 'details', id })} {disabled}
-                    ><Icon name="cable" size="sm" />Connection</button
-                  >
-                  <button
-                    class="btn"
-                    class:primary={!service.running}
-                    onclick={() => toggle(service)}
-                    {disabled}
-                  >
-                    <Icon
-                      name={service.running ? 'square' : missing ? 'package' : service.issue ? 'settings-2' : 'play'}
-                      size="sm"
-                    />{service.running ? 'Stop' : missing ? 'Set up' : service.issue ? 'Edit port' : 'Start'}
-                  </button>
-                </div>
-              </div>
-            {/if}
-          {/each}
-        </div>
-        <div class="section-title"><h2>Startup</h2></div>
-        <div class="panel item">
-          <p class="grow meta">
-            Choose which databases start with this project. Stopping a database preserves its data.
-          </p>
-          <button class="btn" onclick={() => show({ kind: 'edit', project })} {disabled}
-            >Project settings</button
-          >
-        </div>
+      {:else if page === 'Databases' && databaseModule}
+        {#await databaseModule}
+          <p class="meta" role="status">Opening databases…</p>
+        {:then { default: DatabaseTools }}
+          {#key project.id + ':' + !!project.mariadb}
+            <DatabaseTools
+              snapshot={data} {project} {disabled} {toggle}
+              edit={() => show({ kind: 'edit', project })}
+              details={(id) => show({ kind: 'details', id })}
+              {refresh} {notify} bind:busy={dataBusy}
+            />
+          {/key}
+        {:catch err}
+          <p class="field-error" role="alert">{errorText(err)}</p>
+        {/await}
       {:else if page === 'Mail'}
         {#key project.id}
           <Mail
@@ -1055,6 +1044,15 @@
           {/if}
         </div>
       </Modal>
+    {:else if view?.kind === 'siteTools'}
+      {@const target = view.project}
+      {#await import('./SiteTools.svelte')}
+        <Modal title="Site tools" {dismiss}><p role="status">Opening site tools…</p></Modal>
+      {:then { default: SiteTools }}
+        <SiteTools snapshot={data} project={target} {disabled} {dismiss} {refresh} {notify} bind:busy={dataBusy} />
+      {:catch err}
+        <Modal title="Site tools" {dismiss}><p role="alert">{errorText(err)}</p></Modal>
+      {/await}
     {:else if view?.kind === 'details'}
       {@const id = view.id}
       {@const service = data.services.find((s) => s.id === id)}

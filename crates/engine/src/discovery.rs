@@ -172,7 +172,7 @@ fn site(folder: &Path) -> Option<(PathBuf, &'static str)> {
     None
 }
 
-fn claim(used: &mut HashSet<u16>, start: u16, web: bool) -> Result<u16, String> {
+pub(crate) fn claim(used: &mut HashSet<u16>, start: u16, web: bool) -> Result<u16, String> {
     // Avoid repeated OS probes of the same busy ports. HTTPS, mail and
     // databases are disabled on import, so only check HTTP against live ports.
     (start..=u16::MAX)
@@ -217,6 +217,7 @@ impl DiscoveryScan {
             mail: false,
             mail_port: claim(ports, 1025, false)?,
             mysql: false,
+            mariadb: false,
             postgresql: false,
             mysql_port: (mysql != self.mysql).then_some(mysql),
             postgres_port: (postgres != self.postgres).then_some(postgres),

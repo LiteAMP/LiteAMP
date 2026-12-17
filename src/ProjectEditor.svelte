@@ -20,7 +20,7 @@
     normalizeAliases,
     portConflict,
     routingChanged,
-    serviceNames,
+    serviceName,
     suggestedDatabasePorts,
     templateNames,
     type AddressSection,
@@ -102,6 +102,7 @@
         draft.mail !== project.mail ||
         (draft.mail && draft.mailPort !== project.mailPort) ||
         draft.mysql !== project.mysql ||
+        !!draft.mariadb !== !!project.mariadb ||
         draft.postgresql !== project.postgresql ||
         (draft.mysqlPort ?? null) !== (project.mysqlPort ?? null) ||
         (draft.postgresPort ?? null) !== (project.postgresPort ?? null)),
@@ -155,6 +156,9 @@
 
   function toggleDatabase(id: (typeof databases)[number], enabled: boolean) {
     draft[id] = enabled
+    if (id === 'mysql' && enabled && !project.id && draft.mariadb == null) {
+      draft.mariadb = !!snapshot.settings.mariadbd && !snapshot.settings.mysqld
+    }
     const key = id === 'mysql' ? 'mysqlPort' : 'postgresPort'
     if (enabled && !project[id] && (draft[key] == null || (!project.id && draft[key] === project[key]))) {
       const port = suggestedDatabasePorts(draft, snapshot, id)[key]
@@ -304,8 +308,15 @@
                   onchange={(event) => toggleDatabase(id, event.currentTarget.checked)}
                   {disabled}
                 />
-                <img src="/assets/{id}.svg" alt="" />
-                {serviceNames[id]}
+                {#if id === 'mysql'}
+                  <Icon name="database" />
+                  {draft.mysql || (project.id === snapshot.selected && snapshot.mysqlInitialized)
+                    ? serviceName(id, draft)
+                    : 'MySQL / MariaDB'}
+                {:else}
+                  <img src="/assets/{id}.svg" alt="" />
+                  {serviceName(id, draft)}
+                {/if}
               </label>
             {/each}
             <label class="choice">

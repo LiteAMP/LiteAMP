@@ -13,7 +13,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
+pub(crate) mod database_tools;
 mod php_extensions;
+pub(crate) mod site_tools;
 pub(crate) mod templates;
 
 #[derive(Copy, Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -58,6 +60,8 @@ pub struct RunningProject {
 
 #[derive(Serialize)]
 pub struct Snapshot {
+    #[serde(rename = "mysqlInitialized")]
+    pub mysql_initialized: bool,
     #[serde(rename = "discoveryRoot")]
     pub discovery_root: String,
     #[serde(rename = "runningProjects")]
@@ -316,7 +320,11 @@ impl Manager {
                     changed = true;
                 }
             }
-            for (source, db) in [("MySQL", &mut stack.mysql), ("PostgreSQL", &mut stack.pg)] {
+            let mysql_name = self.cfg.project(id).map_or("MySQL", Project::mysql_name);
+            for (source, db) in [
+                (mysql_name, &mut stack.mysql),
+                ("PostgreSQL", &mut stack.pg),
+            ] {
                 if db.as_mut().is_some_and(|s| !s.is_running()) {
                     *db = None;
                     events.push((id.clone(), source, "Database process exited unexpectedly."));
@@ -367,7 +375,7 @@ impl Manager {
                 } else if !Path::new(path).is_file() {
                     Some(format!(
                         "Set up {} in Settings before starting this service.",
-                        id.name()
+                        if id == ServiceId::Mysql { p.mysql_name() } else { id.name() }
                     ))
                 } else if id == ServiceId::Php && cfg!(unix) && !Path::new(&s.fpm).is_file() {
                     Some("Select the PHP-FPM executable in Settings.".into())
@@ -401,6 +409,7 @@ impl Manager {
             })
             .collect();
         Snapshot {
+            mysql_initialized: self.work().join("mysql/data").exists(),
             discovery_root: self.cfg.discovery_root.clone(),
             projects: self.cfg.projects.clone(),
             selected: p.id.clone(),
@@ -572,6 +581,7 @@ impl Manager {
                 p.admin_user = previous.admin_user;
                 p.php_runtime = p.php_runtime.or(previous.php_runtime);
                 p.mysql_port = p.mysql_port.or(previous.mysql_port);
+                p.mariadb = previous.mariadb;
                 p.postgres_port = p.postgres_port.or(previous.postgres_port);
                 previous.id
             } else {
@@ -587,6 +597,17 @@ impl Manager {
                 .ok_or("Project not found.")?;
             p.template = previous.template;
             p.admin_user = previous.admin_user.clone();
+            if p.mariadb != previous.mariadb
+                && self
+                    .home
+                    .join("projects")
+                    .join(&p.id)
+                    .join("mysql/data")
+                    .try_exists()
+                    .map_err(|e| format!("Could not check project database. {e}"))?
+            {
+                return Err(format!("This project already has {} data. To switch engines, export SQL and import it into a new project.", previous.mysql_name()));
+            }
             if previous.host != p.host && crate::domains::mapping(&previous.host)?.owned {
                 return Err("Disconnect the old domain in Settings before changing it.".into());
             }
@@ -604,6 +625,7 @@ impl Manager {
                     || p.mail != previous.mail
                     || p.mail_port != previous.mail_port
                     || p.mysql != previous.mysql
+                    || p.mariadb != previous.mariadb
                     || p.postgresql != previous.postgresql)
             {
                 return Err(
@@ -877,13 +899,17 @@ impl Manager {
             (ServiceId::Mysql, need.mysql, s.mysql_port),
             (ServiceId::Postgresql, need.pg, s.postgres_port),
         ] {
+            let name = if id == ServiceId::Mysql {
+                p.mysql_name()
+            } else {
+                id.name()
+            };
             if requested && !Path::new(id.path(s)).is_file() {
-                return Err(format!("Set up {} in Settings.", id.name()));
+                return Err(format!("Set up {name} in Settings."));
             }
             if requested && !free(port) {
                 return Err(format!(
-                    "{} port {port} is busy. Choose another in Project settings.",
-                    id.name()
+                    "{name} port {port} is busy. Choose another in Project settings."
                 ));
             }
         }
@@ -908,6 +934,7 @@ impl Manager {
             let account = &secrets.project;
             DbServer::start(DbConfig {
                 engine,
+                mariadb: engine == Engine::MySql && p.mariadb,
                 mysql_options: s.mysql_options,
                 postgres_options: s.postgres_options,
                 binary: Path::new(path),
@@ -974,7 +1001,8 @@ impl Manager {
         if let Some(server) = &web {
             templates::check_runtime(p, &server.php_version)?;
         }
-        let mysql = mysql.map_err(|e| format!("MySQL failed to start. {e}"))?;
+        let mysql_name = p.mysql_name();
+        let mysql = mysql.map_err(|e| format!("{mysql_name} failed to start. {e}"))?;
         let pg = pg.map_err(|e| format!("PostgreSQL failed to start. {e}"))?;
         if self.cfg.project(id)? != cfg.project(id)? {
             self.commit(cfg)?
@@ -999,7 +1027,7 @@ impl Manager {
         }
         if let Some(v) = mysql {
             self.stacks.entry(id.to_owned()).or_default().mysql = Some(v);
-            self.record_for(id, "MySQL", "Authenticated database query passed.")
+            self.record_for(id, mysql_name, "Authenticated database query passed.")
         }
         if let Some(v) = pg {
             self.stacks.entry(id.to_owned()).or_default().pg = Some(v);
@@ -1025,7 +1053,11 @@ impl Manager {
         }
         let mut problems = Vec::new();
         for (active, source, item) in [
-            (t.mysql, "MySQL", &mut stack.mysql),
+            (
+                t.mysql,
+                self.cfg.project(id).map_or("MySQL", Project::mysql_name),
+                &mut stack.mysql,
+            ),
             (t.pg, "PostgreSQL", &mut stack.pg),
         ] {
             if let (true, Some(server)) = (active, item.as_mut()) {

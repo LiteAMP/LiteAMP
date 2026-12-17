@@ -183,7 +183,7 @@
       </div>
     </div>
     <p>
-      Develop PHP sites locally with Apache, MySQL and PostgreSQL. Services run under your account and
+      Develop PHP sites locally with Apache, MySQL, MariaDB and PostgreSQL. Services run under your account and
       listen on this computer only.
     </p>
     {#if info}

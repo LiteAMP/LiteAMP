@@ -58,22 +58,32 @@ fn range(label: &str, value: impl Into<i64>, low: i64, high: i64) -> Result<(), 
 
 impl MysqlOptions {
     pub fn validate(&self) -> Result<(), String> {
-        range("MySQL maximum connections", self.max_connections, 10, 500)?;
-        range("MySQL buffer pool (MB)", self.buffer_pool_mb, 16, 4096)?;
         range(
-            "MySQL maximum packet size (MB)",
+            "MySQL / MariaDB maximum connections",
+            self.max_connections,
+            10,
+            500,
+        )?;
+        range(
+            "MySQL / MariaDB buffer pool (MB)",
+            self.buffer_pool_mb,
+            16,
+            4096,
+        )?;
+        range(
+            "MySQL / MariaDB maximum packet size (MB)",
             self.max_packet_mb,
             1,
             1024,
         )?;
         range(
-            "MySQL idle timeout (seconds)",
+            "MySQL / MariaDB idle timeout (seconds)",
             self.wait_timeout_sec,
             30,
             86_400,
         )?;
         range(
-            "MySQL slow query threshold (ms)",
+            "MySQL / MariaDB slow query threshold (ms)",
             self.long_query_ms,
             0,
             60_000,

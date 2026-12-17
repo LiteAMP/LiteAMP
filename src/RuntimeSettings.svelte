@@ -12,7 +12,7 @@
     type SettingsSection,
     type Snapshot,
   } from './api'
-  import { errorText, serviceNames, type Theme } from './workspace'
+  import { errorText, serviceName, type Theme } from './workspace'
   import Icon from './Icon.svelte'
   import RuntimeUpdates from './RuntimeUpdates.svelte'
   import ServiceOptions, { serviceChanged, serviceIssue, resetOptions } from './ServiceOptions.svelte'
@@ -97,6 +97,7 @@
     ['php', 'PHP CLI', 'php.exe', 'php'],
     ['fpm', 'PHP-FPM', '', 'php-fpm'],
     ['mysqld', 'MySQL', 'mysqld.exe', 'mysqld'],
+    ['mariadbd', 'MariaDB', 'mariadbd.exe', 'mariadbd'],
     ['postgres', 'PostgreSQL', 'postgres.exe', 'postgres'],
   ] as const
   type PathKey = (typeof fields)[number][0]
@@ -117,7 +118,7 @@
   const projectServices = $derived(
     [
       'Apache + PHP',
-      project.mysql && 'MySQL',
+      project.mysql && serviceName('mysql', project),
       project.postgresql && 'PostgreSQL',
       project.mail && 'Mail tester',
     ]
@@ -152,7 +153,7 @@
         return {
           section: id,
           target: 'setting-' + id + '-' + field.key,
-          label: serviceNames[id] + ' · ' + field.label,
+          label: serviceName(id, project) + ' · ' + field.label,
         }
     }
   })
@@ -169,8 +170,8 @@
     window.scrollTo({ top: 0 })
   }
 
-  function paths(id: ServiceId = 'apache') {
-    const field = { apache: 'httpd', php: 'php', mysql: 'mysqld', postgresql: 'postgres' }[id]
+  function paths(id: ServiceId | 'mariadb' = 'apache') {
+    const field = { apache: 'httpd', php: 'php', mysql: 'mysqld', mariadb: 'mariadbd', postgresql: 'postgres' }[id]
     if (!advanced) return
     advanced.open = true
     advanced.scrollIntoView({ block: 'start' })
@@ -227,8 +228,8 @@
     try {
       resetOptions(draft, id, await runtimeDefaults())
       resetLabel = serviceChanged(settings, draft, id)
-        ? serviceNames[id] + ' defaults ready to save.'
-        : serviceNames[id] + ' is using the default settings.'
+        ? serviceName(id, project) + ' defaults ready to save.'
+        : serviceName(id, project) + ' is using the default settings.'
     } catch (err) {
       resetError = errorText(err)
     } finally {
@@ -308,7 +309,12 @@
       <div class="engines">
         {#each services as id}
           <button aria-pressed={section === id} onclick={() => navigate(id)} disabled={busy || startupBusy}>
-            <img class={id} src="/assets/{id}.svg" alt="" />{serviceNames[id]}
+            {#if id === 'mysql' && project.mariadb}
+              <Icon name="database" size="sm" />
+            {:else}
+              <img class={id} src="/assets/{id}.svg" alt="" />
+            {/if}
+            {serviceName(id, project)}
             {@render marker(id)}
           </button>
         {/each}
@@ -589,7 +595,7 @@
               >{dirty.length === 1 ? 'Unsaved changes' : 'Changes in ' + dirty.length + ' sections'}</strong
             >
             <p class="meta">
-              {dirty.map((id) => (id === 'runtimes' ? 'Executable paths' : serviceNames[id])).join(' · ')}
+              {dirty.map((id) => (id === 'runtimes' ? 'Executable paths' : serviceName(id, project))).join(' · ')}
             </p>
           {/if}
         </div>

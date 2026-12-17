@@ -29,6 +29,7 @@ pub struct Release {
 #[derive(Serialize)]
 pub struct RuntimePackage {
     pub id: ServiceId,
+    pub mariadb: bool,
     pub installed: Option<String>,
     pub version: String,
     pub size: u64,
@@ -72,6 +73,7 @@ impl Default for Catalog {
             (Apache,"2.4.72","https://www.apachelounge.com/download/VS18/binaries/httpd-2.4.72-261209-Win64-VS18.zip",14809387,"12940ba85884332b3cbf6c0e3b03dd74819087df6bc42032b4105b7d847c61a2"),
             (Php,"8.6.0","https://downloads.php.net/~windows/releases/archives/php-8.6.0-Win32-vs18-x64.zip",39726247,"daf3639addc12197bfea7aff8797edc78939f5d8809e0cced49d899347c337b0"),
             (Mysql,"26.10.0.1","https://cdn.mysql.com/Downloads/MySQL-26.10/mysql-26.10.0.1-winx64.zip",384547931,"8f313612e2efbb46643d7105595373daa77cb55179715cb6ac96382457c21291"),
+            (Mysql,"11.8.10","https://archive.mariadb.org/mariadb-11.8.10/winx64-packages/mariadb-11.8.10-winx64.zip",99027722,"05d04b46763ea3dc9111bfc82dc061e0a158c682a73d31ba34b13f2653c88d17"),
             (Postgresql,"19.0","https://get.enterprisedb.com/postgresql/postgresql-19.0-4-windows-x64-binaries.zip",68540492,"f46b3a4e94a932a3627e0ebc88935a13ed61cee9f6c476b6860635a76eb37e80")
         ];
         Self {
@@ -216,7 +218,12 @@ impl Catalog {
             let php = std::thread::scope(|s| {
                 for (current, notice) in self.entries.iter_mut().filter(|(r, _)| r.id != Php) {
                     s.spawn(move || {
-                        *notice = match crate::releases::latest(current.id) {
+                        let latest = if current.is_mariadb() {
+                            crate::releases::mariadb()
+                        } else {
+                            crate::releases::latest(current.id)
+                        };
+                        *notice = match latest {
                             Ok(next) => current.accept(next).err().unwrap_or_default(),
                             Err(e) => format!("Could not refresh this listing. {e}"),
                         };
@@ -304,7 +311,11 @@ impl Release {
 
     #[cfg(windows)]
     fn accept(&mut self, next: Release) -> Result<(), String> {
-        if !next.valid() || next.id != self.id || parts(&next.version) < parts(&self.version) {
+        if !next.valid()
+            || next.id != self.id
+            || next.is_mariadb() != self.is_mariadb()
+            || parts(&next.version) < parts(&self.version)
+        {
             return Err(
                 "The release feed is behind or invalid. Keeping the previous listing.".into(),
             );
@@ -410,10 +421,25 @@ pub(crate) fn download_with_command(
     }
 }
 impl Release {
+    // Runtime folders are distinct, while the project service, credentials,
+    // and data slot are shared. Only publisher URLs enter the catalog.
+    fn is_mariadb(&self) -> bool {
+        self.id == Mysql && self.url.starts_with("https://archive.mariadb.org/mariadb-")
+    }
+
+    fn runtime_folder(&self) -> &'static str {
+        if self.is_mariadb() {
+            "mariadb"
+        } else {
+            self.id.folder()
+        }
+    }
+
     fn valid(&self) -> bool {
         let source = match self.id {
             Apache => "https://www.apachelounge.com/download/",
             Php => "https://downloads.php.net/~windows/releases/",
+            Mysql if self.is_mariadb() => "https://archive.mariadb.org/mariadb-",
             Mysql => "https://cdn.mysql.com/Downloads/MySQL-",
             Postgresql => "https://get.enterprisedb.com/postgresql/",
         };
@@ -427,7 +453,7 @@ impl Release {
                 .bytes()
                 .all(|c| c.is_ascii_digit() || c == b'.')
             && parts(&self.version).is_some()
-            && ((self.id == Mysql && self.sha256.is_empty())
+            && ((self.id == Mysql && !self.is_mariadb() && self.sha256.is_empty())
                 || (self.sha256.len() == 64 && self.sha256.bytes().all(|b| b.is_ascii_hexdigit())))
     }
     fn required(&self) -> &'static [&'static str] {
@@ -458,6 +484,13 @@ impl Release {
                 "ext/php_pdo_mysql.dll",
                 "ext/php_pdo_pgsql.dll",
             ],
+            Mysql if self.is_mariadb() => &[
+                "bin/mariadbd.exe",
+                "bin/server.dll",
+                "bin/mariadb-install-db.exe",
+                "bin/mariadb.exe",
+                "bin/mariadb-dump.exe",
+            ],
             Mysql => &["bin/mysqld.exe", "bin/mysql.exe", "bin/mysqladmin.exe"],
             Postgresql => &[
                 "bin/postgres.exe",
@@ -468,7 +501,7 @@ impl Release {
         }
     }
     fn target(&self, home: &Path) -> PathBuf {
-        let dir = home.join("runtimes").join(self.id.folder());
+        let dir = home.join("runtimes").join(self.runtime_folder());
         let target = dir.join(&self.version);
         if let Some(build) = self.revision(&self.url) {
             if fs::read_to_string(target.join(".source")).is_ok_and(|url| url != self.url) {
@@ -482,7 +515,8 @@ impl Release {
         let version = match self.id {
             Postgresql => format!("postgres-{}", self.version.split('.').next()?),
             Mysql => format!(
-                "mysql-{}",
+                "{}-{}",
+                self.runtime_folder(),
                 self.version
                     .split('.')
                     .take(3)
@@ -492,6 +526,9 @@ impl Release {
             _ => return None,
         };
         for p in manager.cfg.projects.iter().chain(&manager.cfg.archived) {
+            if self.id == Mysql && self.is_mariadb() != p.mariadb {
+                continue;
+            }
             let data = manager
                 .home
                 .join("projects")
@@ -508,12 +545,16 @@ impl Release {
         None
     }
     fn info(&self, manager: &Manager, notice: &str) -> RuntimePackage {
-        let path = Path::new(self.id.path(&manager.cfg.settings));
-        let installed = path
-            .is_file()
-            .then(|| known_version(self.id.path(&manager.cfg.settings)));
+        let binary = if self.is_mariadb() {
+            &manager.cfg.settings.mariadbd
+        } else {
+            self.id.path(&manager.cfg.settings)
+        };
+        let path = Path::new(binary);
+        let installed = path.is_file().then(|| known_version(binary));
         let mut result = RuntimePackage {
             id: self.id,
+            mariadb: self.is_mariadb(),
             status: "available",
             size: self.size,
             version: self.version.clone(),
@@ -531,7 +572,7 @@ impl Release {
             return result;
         }
         let active = result.installed.as_deref().and_then(parts);
-        let managed = path.starts_with(manager.home.join("runtimes").join(self.id.folder()));
+        let managed = path.starts_with(manager.home.join("runtimes").join(self.runtime_folder()));
         if result.installed.is_some() && !managed {
             result.installed = Some("Custom path".into());
             result.note =
@@ -578,6 +619,7 @@ impl Manager {
             }
             RuntimePackage {
                 id: item.id,
+                mariadb: false,
                 installed: item.installed.clone(),
                 version: item.version.clone(),
                 size: 0,
@@ -586,7 +628,11 @@ impl Manager {
                 check_error: item.error.clone(),
                 php_releases: Vec::new(),
             }
-        }).collect();
+        }).chain(catalog.entries.iter().filter(|(r, _)| r.is_mariadb()).map(|(r, _)| {
+            let mut package = r.info(self, "");
+            package.note = "Choose a native MariaDB 10.6+ installation with server and client tools. Select mariadbd under Executable paths.".into();
+            package
+        })).collect();
         #[cfg(windows)]
         catalog
             .entries
@@ -633,7 +679,8 @@ impl Manager {
         version: Option<&str>,
         notify: Observer<'_>,
     ) -> Result<(), String> {
-        if let Some(version) = version {
+        let mariadb = id == Mysql && version == Some("mariadb");
+        if let Some(version) = version.filter(|_| !mariadb) {
             #[cfg(windows)]
             if id == Php {
                 let release = catalog
@@ -655,7 +702,7 @@ impl Manager {
         let release = catalog
             .entries
             .iter()
-            .find(|(r, _)| r.id == id)
+            .find(|(r, _)| r.id == id && r.is_mariadb() == mariadb)
             .ok_or("Unknown runtime.")?;
         self.install(&release.0, None, notify)
     }
@@ -666,7 +713,7 @@ impl Manager {
         let (pin, _) = releases
             .entries
             .iter()
-            .find(|(r, _)| r.id == id)
+            .find(|(r, _)| r.id == id && !r.is_mariadb())
             .ok_or("Unknown runtime.")?;
         self.install(pin, Some(file), &|_| true)
     }
@@ -692,14 +739,20 @@ impl Manager {
         }
         let target = self.provision(r, offline, notify)?;
         let mut cfg = self.cfg.clone();
-        r.id.set_path(
-            &mut cfg.settings,
-            target.join(r.required()[0]).to_string_lossy().into_owned(),
-        );
+        let binary = target.join(r.required()[0]).to_string_lossy().into_owned();
+        if r.is_mariadb() {
+            cfg.settings.mariadbd = binary;
+        } else {
+            r.id.set_path(&mut cfg.settings, binary);
+        }
         cfg.persist(&self.home)?;
         self.cfg = cfg;
         self.record(
-            r.id.name(),
+            if r.is_mariadb() {
+                "MariaDB"
+            } else {
+                r.id.name()
+            },
             format!("Installed {} in the LiteAMP runtime folder.", r.version),
         );
         Ok(())
@@ -757,7 +810,11 @@ impl Release {
             if !base.join(f).is_file() {
                 return Err(format!(
                     "Incomplete {} package. Missing {f}.",
-                    self.id.name()
+                    if self.is_mariadb() {
+                        "MariaDB"
+                    } else {
+                        self.id.name()
+                    }
                 ));
             }
         }
@@ -797,7 +854,7 @@ impl Release {
             Apache => "Apache24".into(),
             Php => String::new(),
             Postgresql => "pgsql".into(),
-            Mysql => format!("mysql-{}-winx64", self.version),
+            Mysql => format!("{}-{}-winx64", self.runtime_folder(), self.version),
         };
         if zip.len() > 25000 {
             return Err("Too many files in the download.".into());
@@ -923,7 +980,7 @@ mod tests {
         assert_eq!(versions[0].version, primary.version);
         assert_eq!(versions[1].version, version);
         let packages = manager.runtime_packages(&list);
-        assert_eq!(packages.len(), 4);
+        assert_eq!(packages.len(), 5);
         let php = packages.iter().find(|pkg| pkg.id == Php).unwrap();
         assert_eq!(php.php_releases.iter().filter(|r| r.installed).count(), 2);
     }
@@ -1128,6 +1185,63 @@ mod tests {
         assert_eq!(r.info(&manager, "").status, "installed");
         assert!(r.info(&manager, "").version.is_empty());
     }
+    #[test]
+    fn independent_mysql_and_mariadb_runtime_catalogs() {
+        let (_tmp, mut manager, _) = previous();
+        let list = Catalog::default();
+        let (maria, _) = list.entries.iter().find(|(r, _)| r.is_mariadb()).unwrap();
+        let (mysql, _) = list
+            .entries
+            .iter()
+            .find(|(r, _)| r.id == Mysql && !r.is_mariadb())
+            .unwrap();
+        assert!(maria.valid());
+        let mut bad = maria.clone();
+        bad.sha256.clear();
+        assert!(!bad.valid());
+        assert!(bad.accept(mysql.clone()).is_err());
+        let dir = manager
+            .home
+            .join("projects")
+            .join(&manager.cfg.selected)
+            .join("mysql/data");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(".liteamp-runtime"), "mysql-8.0.21").unwrap();
+        assert!(mysql.migration(&manager).is_some());
+        assert!(maria.migration(&manager).is_none());
+        manager.cfg.projects[0].mariadb = true;
+        assert!(maria.migration(&manager).is_some());
+        assert!(mysql.migration(&manager).is_none());
+        fs::write(dir.join(".liteamp-runtime"), "mariadb-11.8.8").unwrap();
+        assert!(maria.migration(&manager).is_none());
+    }
+
+    #[test]
+    #[ignore = "downloads and verifies the latest MariaDB archive"]
+    fn live_mariadb_update() {
+        let (_tmp, mut manager, _) = previous();
+        let before = manager.cfg.settings.mysqld.clone();
+        let mut list = Catalog::default();
+        let (maria, _) = list
+            .entries
+            .iter_mut()
+            .find(|(r, _)| r.is_mariadb())
+            .unwrap();
+        maria.accept(crate::releases::mariadb().unwrap()).unwrap();
+        manager.cfg.settings.mariadbd.clear();
+        manager
+            .install_version_with_progress(&list, Mysql, Some("mariadb"), &|_| true)
+            .unwrap();
+        let package = manager
+            .runtime_packages(&list)
+            .into_iter()
+            .find(|pkg| pkg.mariadb)
+            .unwrap();
+        assert_eq!(package.status, "installed");
+        assert!(Path::new(&manager.cfg.settings.mariadbd).is_file());
+        assert_eq!(manager.cfg.settings.mysqld, before);
+    }
+
     #[test]
     #[ignore = "downloads a real Apache archive from the vendor"]
     fn live_apache_update() {
