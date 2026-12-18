@@ -412,18 +412,23 @@
 
   function select(project: Project) {
     if (disabled) return
-    const destination = page === 'Composer' && (!view || view.kind === 'switch') ? 'Composer' : 'Overview'
-    if (current?.id === project.id) {
-      dismiss()
-      if (!tray) go(destination)
-      return
+    const stayInSettings = page === 'Settings'
+    const keepComposer = page === 'Composer' && (!view || view.kind === 'switch')
+    const finish = () => {
+      if (!tray && !stayInSettings) go(keepComposer ? 'Composer' : 'Overview')
     }
     dismiss()
+    mobileNav = false
+    if (current?.id === project.id) {
+      finish()
+      return
+    }
     void update(
       'Switching',
       () => api.selectProject(project.id),
       () => {
-        if (!tray) go(destination)
+        if (stayInSettings) reviewWeb = false
+        finish()
       },
     )
   }
@@ -983,6 +988,7 @@
             trayAvailable={data.tray}
             launch={data.launch}
             {saveLaunch}
+            switchProject={() => show({ kind: 'switch' })}
             editServices={(focusDatabase) => show({ kind: 'edit', project, focusDatabase })}
             {theme}
             {setTheme}

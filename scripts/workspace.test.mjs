@@ -12,6 +12,7 @@ import {
   phpLabel,
   portConflict,
   projectPorts,
+  projectRuntimeSummary,
   projectSaveMode,
   projectStatus,
   routingChanged,
@@ -47,6 +48,22 @@ function add(snapshot, id) {
   snapshot.projects.push(p)
   return p
 }
+
+test('Settings shows each project’s effective PHP and enabled database ports', () => {
+  const snapshot = workspace()
+  const first = add(snapshot, 'alpha')
+  const second = add(snapshot, 'beta')
+  second.phpRuntime = legacy
+  second.mariadb = true
+  second.postgresql = false
+  assert.equal(projectRuntimeSummary(first, snapshot), 'PHP 8.5 · MySQL 13306 · PostgreSQL 15432')
+  assert.equal(projectRuntimeSummary(second, snapshot), 'PHP 8.3 · MariaDB 13307')
+  snapshot.settings.mysqlPort = 3306
+  assert.equal(projectRuntimeSummary(first, snapshot), 'PHP 8.5 · MySQL 3306 · PostgreSQL 15432')
+  assert.equal(projectRuntimeSummary(second, snapshot), 'PHP 8.3 · MariaDB 13307')
+  second.mysql = false
+  assert.equal(projectRuntimeSummary(second, snapshot), 'PHP 8.3')
+})
 
 test('MariaDB and MySQL readiness follow the project or draft engine', () => {
   const snapshot = workspace()

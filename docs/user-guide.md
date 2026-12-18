@@ -296,7 +296,16 @@ Choose **Dashboard** from the tray menu or launch LiteAMP again to return to the
 
 ## Runtime settings
 
-Runtime settings apply across the workspace. You can override the PHP build and database ports for each project. Search for a setting such as `upload` or `slow query`, or open a service in **Settings**. Edit multiple sections, stop all services, choose **Save all** and restart the projects you need. **Reset to defaults** stages changes for one service. **Revert all** discards all unsaved edits.
+Use **Active project** at the top of **Settings** or press **Alt+P** to switch sites. LiteAMP stays on the same tab and keeps your unsaved edits. Switching leaves running services alone. If **Start project services** is on, LiteAMP starts the last selected project on the next launch.
+
+| What you want to change | Where to go | What changes |
+| --- | --- | --- |
+| Appearance, startup or tray behavior | **General** | The whole app |
+| Domains, HTTPS, PHP version, services or ports | **Edit project** | Only the active project. Choose **Use default** on a custom database port to follow workspace changes again. |
+| PHP extensions or Xdebug | **PHP → Extensions** or **PHP → Xdebug** | Every site using the selected PHP build. Switching projects selects that project's build. |
+| Executable paths and service defaults | **Runtimes**, **Apache**, **PHP → Settings**, **MySQL / MariaDB** or **PostgreSQL** | All projects in the workspace, except where a project overrides the PHP build or a database port |
+
+Search for a setting such as `upload` or `slow query`, or open a service in **Settings**. For workspace changes, edit as many sections as you need, stop all services, choose **Save all** and restart the projects you need. **Reset to defaults** stages changes for one service. **Revert all** discards unsaved workspace changes.
 
 | Service | Starting values |
 | --- | --- |
@@ -307,7 +316,7 @@ Runtime settings apply across the workspace. You can override the PHP build and 
 
 **PHP debug mode** enables full error reporting and display in LiteAMP's web server. Joomla keeps warnings in the log to protect session headers. To pause execution at a breakpoint, [enable Xdebug](#debug-with-xdebug). Leave space in the [PHP POST limit](https://www.php.net/manual/en/ini.core.php#ini.post-max-size) for multipart form data. LiteAMP sets Apache's request body limit to the same size.
 
-Choose **Show log file** in a service's settings. Apache and PHP share `web/error.log`. Each database writes its own `data/slow.log` when enabled. PostgreSQL uses `-1` to disable slow logging. A threshold of `0` can record every statement. Logs may contain private data and grow quickly. Turn off diagnostics after troubleshooting.
+Choose **Project log** in a service's settings to find the active project's log. Apache and PHP share `web/error.log`. Each database writes its own `data/slow.log` when enabled. PostgreSQL uses `-1` to disable slow logging. A threshold of `0` can record every statement. Logs may contain private data and grow quickly. Turn off diagnostics after troubleshooting.
 
 ## Manage PHP extensions
 

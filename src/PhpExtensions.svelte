@@ -74,7 +74,14 @@
   const busy = $derived(disabled || !!action)
   const versions = $derived(snapshot.phpVersions)
   const defaultKey = $derived(keyOf(snapshot.settings))
-  const projectKey = $derived(keyOf(snapshot.projects.find((p) => p.id === snapshot.selected)?.phpRuntime ?? snapshot.settings))
+  const selectedId = $derived(snapshot.selected)
+  const projectKey = $derived(keyOf(snapshot.projects.find((p) => p.id === selectedId)?.phpRuntime ?? snapshot.settings))
+  // Follow the new project's PHP, keeping pending edits attached to their original builds.
+  $effect.pre(() => {
+    selectedId
+    projectKey
+    chosen = ''
+  })
   const pending = $derived(Object.keys(drafts).filter((key) => changes(drafts[key])))
   // Keep an edited build reachable even if the user changes the default PHP path.
   const choices = $derived([
@@ -131,6 +138,12 @@
     untrack(() => { if (!action) void load() })
   })
 
+  function finish(id: string) {
+    action = ''
+    // The sidebar or tray can switch sites while a PHP operation is in flight.
+    if (active && key && key !== id) void load()
+  }
+
   async function load() {
     error = note = ''
     if (action || missing) return
@@ -149,13 +162,14 @@
     } catch (err) {
       error = errorText(err)
     } finally {
-      action = ''
+      finish(id)
     }
   }
 
   async function install() {
     if (busy || !info?.xdebugAvailable) return
     action = 'install'
+    const id = key
     const target = build
     error = note = ''
     try {
@@ -166,7 +180,7 @@
     } catch (err) {
       error = errorText(err)
     } finally {
-      action = ''
+      finish(id)
     }
   }
 
@@ -183,7 +197,7 @@
     } catch (err) {
       error = errorText(err)
     } finally {
-      action = ''
+      finish(id)
     }
   }
 
@@ -228,7 +242,7 @@
   {:else if info}
     <div class="scope meta">
       {#if info.sites.length}
-        <span class="ell" title={info.sites.join(', ')}>Used by {info.sites.join(', ')}</span>
+        <span class="ell" title={info.sites.join(', ')}>Changes to this build apply to {info.sites.join(', ')}</span>
       {:else}
         <span>No projects use this build yet.</span>
       {/if}

@@ -162,7 +162,7 @@
 {/snippet}
 
 <div class="section-title">
-  <h2>Runtime updates</h2>
+  <h2>Workspace runtimes</h2>
   <button class="btn" onclick={() => load(true)} disabled={disabled || loading}>
     <Icon name="refresh-cw" size="sm" />{checking ? 'Checking…' : 'Check for updates'}
   </button>

@@ -19,6 +19,7 @@ export const serviceNames = {
   postgresql: 'PostgreSQL',
 } satisfies Record<ServiceId, string>
 
+export const settingsNames = { ...serviceNames, mysql: 'MySQL / MariaDB' }
 export const databases = ['mysql', 'postgresql'] as const
 export const databasePortKeys = { mysql: 'mysqlPort', postgresql: 'postgresPort' } as const
 
@@ -125,6 +126,15 @@ export function projectPorts(p: Project, snapshot: Snapshot) {
     mysqlPort: p.mysqlPort ?? snapshot.settings.mysqlPort,
     postgresPort: p.postgresPort ?? snapshot.settings.postgresPort,
   }
+}
+
+export function projectRuntimeSummary(project: Project, snapshot: Snapshot) {
+  const { mysqlPort, postgresPort } = projectPorts(project, snapshot)
+  return [
+    phpLabel(project, snapshot),
+    project.mysql && serviceName('mysql', project) + ' ' + mysqlPort,
+    project.postgresql && 'PostgreSQL ' + postgresPort,
+  ].filter(Boolean).join(' · ')
 }
 
 // Include stopped sites so the next launch does not depend on which site starts first.

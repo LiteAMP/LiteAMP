@@ -103,7 +103,7 @@
 </script>
 
 <div class="section-title">
-  <h2>Domains &amp; HTTPS</h2>
+  <h2>Project domains &amp; HTTPS</h2>
   {#if info}
     <button class="btn" onclick={check} disabled={pending}>
       <Icon name="refresh-cw" size="sm" />Check again
@@ -126,8 +126,8 @@
       <div class="grow">
         {#if setup}<p class="note break">{setup}</p>{/if}
         <p class="meta">
-          Review the domain and local certificate authority. LiteAMP creates its authority if needed. Trust
-          changes and hosts file edits require your confirmation.
+          Review this project’s domain and the certificate authority shared by all LiteAMP sites.
+          Trust changes and hosts file edits require your confirmation.
         </p>
       </div>
       <button class="btn" class:primary={!!setup} onclick={check} disabled={pending}>

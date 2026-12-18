@@ -12,7 +12,8 @@
     type SettingsSection,
     type Snapshot,
   } from './api'
-  import { errorText, serviceName, type Theme } from './workspace'
+  import { errorText, projectRuntimeSummary, serviceName, settingsNames, type Theme } from './workspace'
+  import Avatar from './Avatar.svelte'
   import Icon from './Icon.svelte'
   import RuntimeUpdates from './RuntimeUpdates.svelte'
   import ServiceOptions, { serviceChanged, serviceIssue, resetOptions } from './ServiceOptions.svelte'
@@ -25,6 +26,7 @@
     trayAvailable,
     launch,
     saveLaunch,
+    switchProject,
     editServices,
     platform,
     disabled,
@@ -49,6 +51,7 @@
     trayAvailable: boolean
     launch: LaunchPreferences
     saveLaunch: (next: LaunchPreferences) => Promise<void>
+    switchProject: () => void
     editServices: (id?: 'mysql' | 'postgresql') => void
     platform: string
     disabled: boolean
@@ -138,6 +141,8 @@
     hasEdits = changed || buildEdited
   })
   const busy = $derived(disabled || resetting || choosing || buildBusy)
+  const projectBusy = $derived(busy || startupBusy || !!savingLaunch)
+  const runtimeSummary = $derived(projectRuntimeSummary(project, snapshot))
   // Keep the independent extension drafts mounted through a workspace save.
   const savedSettings = $derived(JSON.stringify(settings))
   $effect(() => {
@@ -153,7 +158,7 @@
         return {
           section: id,
           target: 'setting-' + id + '-' + field.key,
-          label: serviceName(id, project) + ' · ' + field.label,
+          label: settingsNames[id] + ' · ' + field.label,
         }
     }
   })
@@ -228,8 +233,8 @@
     try {
       resetOptions(draft, id, await runtimeDefaults())
       resetLabel = serviceChanged(settings, draft, id)
-        ? serviceName(id, project) + ' defaults ready to save.'
-        : serviceName(id, project) + ' is using the default settings.'
+        ? settingsNames[id] + ' defaults ready to save.'
+        : settingsNames[id] + ' defaults are already in use.'
     } catch (err) {
       resetError = errorText(err)
     } finally {
@@ -296,6 +301,23 @@
 {/snippet}
 
 <div class="settings-shell">
+  <div class="project-context row">
+    <span class="meta context-label">Active project</span>
+    <button
+      class="switch"
+      aria-label="Switch project, currently {project.name}"
+      aria-haspopup="dialog"
+      title="Switch project · {project.name}"
+      onclick={switchProject}
+      disabled={projectBusy}
+    >
+      <Avatar {project} /><span class="ell">{project.name}</span><Icon name="chevron-down" size="sm" />
+    </button>
+    <span class="meta ell summary" title={runtimeSummary}>{runtimeSummary}</span>
+    <button class="btn edit" onclick={() => editServices()} disabled={projectBusy}>
+      <Icon name="pencil" size="sm" />Edit project
+    </button>
+  </div>
   <div class="navigation">
     <div class="sections" role="group" aria-label="Settings sections">
       <div class="category">
@@ -309,12 +331,12 @@
       <div class="engines">
         {#each services as id}
           <button aria-pressed={section === id} onclick={() => navigate(id)} disabled={busy || startupBusy}>
-            {#if id === 'mysql' && project.mariadb}
+            {#if id === 'mysql'}
               <Icon name="database" size="sm" />
             {:else}
               <img class={id} src="/assets/{id}.svg" alt="" />
             {/if}
-            {serviceName(id, project)}
+            {settingsNames[id]}
             {@render marker(id)}
           </button>
         {/each}
@@ -336,7 +358,7 @@
       </div>
     {/if}
     {#if section === 'general'}
-      <div class="section-title"><h2>General</h2></div>
+      <div class="section-title"><h2>App preferences</h2></div>
       <section class="panel general" aria-label="General settings">
         <div class="item">
           <span class="avatar"><Icon name="palette" /></span>
@@ -408,17 +430,11 @@
           <div class="grow">
             <h3 id="startServices-label">Start project services</h3>
             <p id="startServices-help" class="meta break">
+              Start services for the last selected project when LiteAMP opens.
               {#if launch.startServices}
-                <strong>{project.name}</strong> · {projectServices}
-              {:else}
-                Start services for the last selected project when LiteAMP opens.
+                <br /><strong>{project.name}</strong> · {projectServices}
               {/if}
             </p>
-            {#if launch.startServices}
-              <button class="text-btn project-link" onclick={() => editServices()} {disabled}>
-                Project settings <Icon name="chevron-right" size="sm" />
-              </button>
-            {/if}
             {@render preferenceError('startServices')}
           </div>
           {@render preferenceSwitch('startServices')}
@@ -548,7 +564,7 @@
       {/if}
       {#if resetError}<p role="alert" class="field-error break feedback">{resetError}</p>{/if}
       {#if resetLabel}<p role="status" class="meta feedback">{resetLabel}</p>{/if}
-      {#key id}
+      {#key id + project.id}
         <ServiceOptions
           {id}
           {project}
@@ -593,11 +609,9 @@
               >Check {badField.label}<Icon name="chevron-right" size="sm" /></button
             >
           {:else}
-            <strong
-              >{dirty.length === 1 ? 'Unsaved changes' : 'Changes in ' + dirty.length + ' sections'}</strong
-            >
+            <strong>Unsaved workspace settings</strong>
             <p class="meta">
-              {dirty.map((id) => (id === 'runtimes' ? 'Executable paths' : serviceName(id, project))).join(' · ')}
+              {dirty.map((id) => (id === 'runtimes' ? 'Executable paths' : settingsNames[id])).join(' · ')}
             </p>
           {/if}
         </div>
@@ -619,6 +633,39 @@
   .settings-shell {
     container-type: inline-size;
     min-width: 0;
+  }
+  .project-context {
+    gap: 12px;
+    margin-bottom: 11px;
+  }
+  .context-label,
+  .edit {
+    flex: none;
+  }
+  .switch {
+    min-width: 0;
+    max-width: 40%;
+    gap: 8px;
+    padding: 4px 10px 4px 5px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    font-weight: 600;
+  }
+  .switch:hover:not(:disabled) {
+    background: var(--tint);
+    color: var(--accent-ink);
+  }
+  .switch :global(.avatar) {
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+  }
+  .switch > :global(.icon) {
+    color: var(--muted);
+  }
+  .edit {
+    margin-left: auto;
   }
   .navigation {
     position: sticky;
@@ -686,9 +733,6 @@
   .sections img.php {
     width: 21px;
   }
-  :global(:root[data-theme='dark']) .sections img.mysql {
-    filter: brightness(1.95);
-  }
   .marker {
     position: absolute;
     top: 3px;
@@ -725,13 +769,6 @@
   .startup strong {
     color: var(--ink);
     font-weight: 600;
-  }
-  .project-link {
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-    margin-top: 5px;
-    font-size: 0.83rem;
   }
   .composer {
     margin-top: 14px;
@@ -808,19 +845,19 @@
     color: var(--red);
     font-size: 0.87rem;
   }
-  @container (max-width:830px) {
+  @container (max-width:885px) {
     .sections button {
       padding-inline: 7px;
       gap: 5px;
       font-size: 0.81rem;
     }
   }
-  @container (max-width:755px) {
+  @container (max-width:810px) {
     .category :global(.icon) {
       display: none;
     }
   }
-  @container (max-width:680px) {
+  @container (max-width:735px) {
     .sections {
       display: grid;
       grid-template-columns: minmax(0, 1fr);
@@ -860,6 +897,17 @@
       margin-left: auto;
     }
   }
+  @container (max-width:600px) {
+    .project-context {
+      gap: 8px;
+    }
+    .summary {
+      display: none;
+    }
+    .switch {
+      max-width: none;
+    }
+  }
   @container (max-width:420px) {
     .preferences .avatar {
       display: none;
@@ -875,7 +923,9 @@
       gap: 3px;
       padding-inline: 4px;
     }
+    .context-label,
     .category :global(.icon),
+    .engines :global(.icon),
     .engines img {
       display: none;
     }

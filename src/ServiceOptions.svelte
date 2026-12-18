@@ -381,7 +381,7 @@
 
 <script lang="ts">
   import { revealLog } from './api'
-  import { errorText, serviceNames } from './workspace'
+  import { errorText, serviceName, settingsNames } from './workspace'
   import Icon from './Icon.svelte'
 
   let {
@@ -406,11 +406,11 @@
     edited: () => void
   } = $props()
 
-  const name = $derived(id === 'mysql' ? 'MySQL / MariaDB' : serviceNames[id])
+  const name = $derived(settingsNames[id])
   const logLabel = $derived(
-    'Show the current project’s ' +
-      name +
-      (id === 'mysql' || id === 'postgresql' ? ' slow query log' : ' error log'),
+    'Show ' + serviceName(id, project) +
+      (id === 'mysql' || id === 'postgresql' ? ' slow query log' : ' error log') +
+      ' for ' + project.name,
   )
   let logError = $state('')
   let opening = $state(false)
@@ -450,7 +450,7 @@
     <span class="service-logo {id}">
       {#if id === 'mysql'}<Icon name="database" />{:else}<img src="/assets/{id}.svg" alt="" />{/if}
     </span>
-    <h2>{name} settings</h2>
+    <h2>{name} defaults</h2>
   </div>
   <div class="row wrap">
     <button
@@ -460,7 +460,7 @@
       title={logLabel}
       aria-label={logLabel}
     >
-      <Icon name="folder-open" size="sm" />Show log file
+      <Icon name="folder-open" size="sm" />Project log
     </button>
     <button class="btn" onclick={reset} {disabled} title="Reset only {name} settings">
       <Icon name="rotate-cw" size="sm" />Reset to defaults
@@ -469,8 +469,8 @@
 </div>
 <div class="meta scope row wrap">
   <span class="grow">
-    {#if id === 'mysql'}
-      MySQL and MariaDB share these defaults. Changes take effect when each project’s database restarts.
+    {#if id === 'mysql' || id === 'postgresql'}
+      These defaults apply to all projects when the database starts. Custom project ports take priority.
     {:else}
       These settings apply to all projects the next time {name} starts.
     {/if}
