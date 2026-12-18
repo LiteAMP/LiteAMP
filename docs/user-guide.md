@@ -58,7 +58,7 @@ For example, you can compare a Joomla extension on two local installs using diff
 
 **Stop** affects one project. **Stop all** and **Stop & Quit** stop every project. Launch at sign-in starts services only for the last selected project if automatic startup is enabled. Selecting a project never starts it.
 
-Existing projects keep their previous defaults. If two use the same database or SMTP port, use **Edit ports** in Projects and review the suggested ports. Update the corresponding connection details in your application after changing an existing site's ports. LiteAMP does not rewrite existing CMS configuration files.
+If two sites need the same database or SMTP port, use **Edit ports** in Projects and review the suggested ports. See [Change a database port](#change-a-database-port) for project overrides and CMS connections. Update your application's SMTP settings separately.
 
 ### Legacy PHP for Joomla 3
 
@@ -99,7 +99,7 @@ LiteAMP reads the [WordPress update API](https://api.wordpress.org/core/version-
 
 Refreshing the list leaves existing sites unchanged. To update an existing site, back it up and use its CMS dashboard.
 
-Keep `wp-config.php` and `configuration.php` private. They contain the local database password. LiteAMP adds the relevant file to the project's `.gitignore`. If you change the database port, update that file too.
+Keep `wp-config.php` and `configuration.php` private. They contain the local database password. LiteAMP adds the relevant file to the project's `.gitignore` and can [update the database port](#change-a-database-port) in a standard template installation.
 
 ## Use Composer
 
@@ -141,6 +141,14 @@ Start the project, open **Databases** and select **Connection** for a running en
 Each project has its own data directory and credentials for each engine. Credentials live in the OS credential store. On Linux, unlock a Secret Service provider before starting a database. Keep copied passwords out of source control.
 
 **Remove** takes the project out of the list and keeps its files and data. Adding the same folder again restores its project identity. Export the database before moving workspaces or changing runtime versions.
+
+### Change a database port
+
+**Settings** sets the workspace default. A project with a **Custom port** keeps that number when the default changes. Open **Project settings → Database ports** to see what the project uses. Choose **Use default** to follow the workspace setting again, or enter a separate port to run several databases at once.
+
+For example, if Joomla expects `127.0.0.1:13306` but its project uses `13308`, choose **Use default (13306)** if that port is available. For a running database, **Save & restart** checks the new port and restarts the affected services for that project. If startup fails, LiteAMP tries to bring back the previous connection.
+
+For Joomla and WordPress sites created with LiteAMP, a MySQL or MariaDB port change updates the verified local connection in `configuration.php` or `wp-config.php`. If the file is already out of sync, choose **Databases → Sync Joomla port** or **Sync WordPress port** and check the proposed address. LiteAMP leaves imported sites and custom connections alone. Update those applications manually using the details under **Connection**.
 
 ### Work with data
 
@@ -373,6 +381,8 @@ On macOS, LiteAMP checks Homebrew metadata. On Debian and Ubuntu it reads local 
 | Composer reports a missing PHP extension | Check the project's PHP badge and enable the requested extension for that build under **Settings → PHP → Extensions**. Refresh the Composer page after installing a module. |
 | Composer fails verification | Use **Install Composer** to download a verified copy again. Use the workspace update button for new versions so LiteAMP can verify them. |
 | Automatic startup failed | Read the dashboard message and **Logs**. Resolve the missing runtime or port conflict, then choose **Start project**. |
+| MySQL won’t start after a shutdown | Give the server time to recover and retry the original port. Check which project or service owns a busy port before changing it. For a reserved port, choose an available [project database port](#change-a-database-port). Keep the existing data directory intact. |
+| The database is running but Joomla or WordPress can’t connect | Compare **Databases → Connection** with the site's database host. [Check the project override or sync the CMS port](#change-a-database-port). |
 | The browser opens another site | Check the selected project and its exact URL. Review the domain mapping and both web ports. |
 | A framework returns 404 | Select the correct public folder and check the site's [URL rewrites](#url-rewrites). Choose **Route to index.php** for a front controller or **Use .htaccess** for trusted Apache rules. |
 | A site returns 500 after enabling .htaccess | Read the Apache error log for unsupported directives or syntax errors. Switch to **Workspace default** to ignore the file while troubleshooting. |

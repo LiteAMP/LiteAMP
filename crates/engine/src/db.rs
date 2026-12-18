@@ -5,12 +5,15 @@ use crate::database_options::{MysqlOptions, PostgresOptions};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
-    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
+
+mod startup;
+pub(crate) use startup::wait_for_port;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Engine {
@@ -484,7 +487,7 @@ impl DbConfig<'_> {
             .spawn()
             .map_err(io_error)?;
         let result = proc.stdin.take().unwrap().write_all(sql.as_bytes());
-        let output = proc.wait_with_output().map_err(io_error)?;
+        let output = startup::client_output(proc, Duration::from_secs(10))?;
         result.map_err(io_error)?;
         if !output.status.success() {
             return Err("Could not authenticate or query the project database. Check the original credentials and matching client tools.".into());
@@ -497,12 +500,7 @@ impl DbServer {
     pub fn start(config: DbConfig<'_>) -> Result<Self, String> {
         config.validate()?;
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, config.port));
-        let reservation = TcpListener::bind(addr).map_err(|_| {
-            format!(
-                "Database port {} is in use. Choose another port.",
-                config.port
-            )
-        })?;
+        let reservation = startup::reserve("Database", config.port, Duration::ZERO)?;
         fs::create_dir_all(config.work).map_err(io_error)?;
         if !config.work.symlink_metadata().map_err(io_error)?.is_dir() {
             return Err("The private database directory must not be a symbolic link.".into());
@@ -520,8 +518,9 @@ impl DbServer {
             .truncate(false)
             .open(config.work.join("instance.lock"))
             .map_err(io_error)?;
-        fs2::FileExt::try_lock_exclusive(&lock)
-            .map_err(|_| "This database is already managed by another LiteAMP instance.")?;
+        fs2::FileExt::try_lock_exclusive(&lock).map_err(|_| {
+            "Another LiteAMP process is using this project's database or it is still shutting down. Wait for it to stop before retrying."
+        })?;
         let control = match config.engine {
             Engine::MySql => {
                 config.mysql_client()?;
@@ -566,22 +565,28 @@ impl DbServer {
             control,
             lock: Some(lock),
         };
-        server.await_ready(addr)?;
-        if upgrading {
-            private_file(config.work, &version)?
-                .persist(marker)
-                .map_err(|e| io_error(e.error))?;
+        let result = (|| {
+            server.await_ready(addr, setup)?;
+            if upgrading {
+                private_file(config.work, &version)?
+                    .persist(marker)
+                    .map_err(|e| io_error(e.error))?;
+            }
+            if setup && config.engine == Engine::Postgres {
+                config.query(true, &config.postgres_setup())?;
+            }
+            if config.query(false, "SELECT 1;\n")? != "1" {
+                return Err("The database did not return the expected result.".into());
+            }
+            if setup {
+                fs::write(ready, []).map_err(io_error)?;
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => Ok(server),
+            Err(reason) => Err(server.failed_start(reason)),
         }
-        if setup && config.engine == Engine::Postgres {
-            config.query(true, &config.postgres_setup())?;
-        }
-        if config.query(false, "SELECT 1;\n")? != "1" {
-            return Err("The database did not return the expected result.".into());
-        }
-        if setup {
-            fs::write(ready, []).map_err(io_error)?;
-        }
-        Ok(server)
     }
 
     fn owns_pid(&self, require_ready: bool) -> bool {
@@ -604,23 +609,6 @@ impl DbServer {
             && (!require_ready
                 || self.engine == Engine::MySql
                 || text.lines().nth(7).is_some_and(|s| s.trim() == "ready"))
-    }
-
-    fn await_ready(&mut self, addr: SocketAddr) -> Result<(), String> {
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(30) {
-            if !self.is_running() {
-                break;
-            }
-            if self.owns_pid(true)
-                && (self.engine == Engine::Postgres
-                    || TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok())
-            {
-                return Ok(());
-            }
-            thread::sleep(Duration::from_millis(80));
-        }
-        Err(format!("The database could not start on {addr}. Check that the port is free and the runtime matches {}.",self.data.display()))
     }
 
     pub fn is_running(&mut self) -> bool {
@@ -712,6 +700,7 @@ impl Drop for DbServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
     use uuid::Uuid;
 
     fn secrets() -> (String, String) {
@@ -951,6 +940,26 @@ mod tests {
         assert!(fs::read_to_string(log)
             .unwrap()
             .contains("liteamp_slow_probe"));
+        if engine == Engine::MySql {
+            // Simulate a power loss only in this test's disposable cluster.
+            // Keep the stale PID and recovery files exactly as the server left them.
+            let mut crashed = DbServer::start(config()).unwrap();
+            config()
+                .query(false, "INSERT INTO round_trip VALUES(23);\n")
+                .unwrap();
+            crashed.child.kill().unwrap();
+            crashed.child.wait().unwrap();
+            drop(crashed);
+            wait_for_port("Test database", port).unwrap();
+            let recovered = DbServer::start(config()).unwrap();
+            assert_eq!(
+                config()
+                    .query(false, "SELECT SUM(id) FROM round_trip;\n")
+                    .unwrap(),
+                "40"
+            );
+            drop(recovered);
+        }
         assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok());
         assert!(!fs::read_dir(scratch.path()).unwrap().any(|e| e
             .unwrap()

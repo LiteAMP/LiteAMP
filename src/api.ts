@@ -220,6 +220,8 @@ export const cancelInstall = () => invoke<void>('cancel_install')
 
 export const snapshot = () => invoke<Snapshot>('snapshot')
 export const saveProject = (project: Project) => invoke<Snapshot>('save_project', { project })
+export const saveProjectPorts = (project: Project) => invoke<Snapshot>('save_project_ports', { project })
+export const syncCmsPort = (projectId: string) => invoke<Snapshot>('sync_cms_port', { projectId })
 export type Discovery = {
   root: string
   candidates: { project: Project; kind: string }[]

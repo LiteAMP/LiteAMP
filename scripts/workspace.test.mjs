@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  busyDatabase,
   domainIssue,
   invalidAddress,
+  managedDatabaseConfig,
   missingRuntimes,
   needsRuntime,
   newProject,
@@ -10,6 +12,7 @@ import {
   phpLabel,
   portConflict,
   projectPorts,
+  projectSaveMode,
   projectStatus,
   routingChanged,
   suggestedDatabasePorts,
@@ -104,6 +107,67 @@ test('database suggestions respect unsaved web, mail and retained database ports
   assert.equal(suggestedDatabasePorts({ ...draft, postgresql: false }, snapshot).mysqlPort, 13311)
   const pgOnly = suggestedDatabasePorts({ ...draft, mysqlPort: 15433 }, snapshot, 'postgresql')
   assert.equal(pgOnly.postgresPort, 15434)
+})
+
+test('moving a Joomla project back to its default restarts only if its database is active', () => {
+  const snapshot = workspace()
+  const site = { ...add(snapshot, 'alpha'), template: 'joomla', mysqlPort: 13308 }
+  const reset = { ...site, mysqlPort: null }
+  assert.equal(projectPorts(site, snapshot).mysqlPort, 13308)
+  assert.equal(projectPorts(reset, snapshot).mysqlPort, 13306)
+  assert.equal(projectSaveMode(site, reset, snapshot), 'ports')
+  snapshot.runningProjects = [{ id: site.id, web: true, mysql: false, postgresql: true }]
+  assert.equal(projectSaveMode(site, reset, snapshot), 'ports')
+  snapshot.runningProjects[0].mysql = true
+  assert.equal(projectSaveMode(site, reset, snapshot), 'restartPorts')
+  assert.equal(projectSaveMode(site, { ...site, postgresPort: 15436 }, snapshot), 'restartPorts')
+  snapshot.settings.mysqlPort = 13308
+  assert.equal(projectSaveMode(site, reset, snapshot), 'ports')
+  snapshot.settings.mysqlPort = 13309
+  assert.equal(projectPorts(site, snapshot).mysqlPort, 13308)
+  assert.equal(projectPorts(reset, snapshot).mysqlPort, 13309)
+})
+
+test('port-only save keeps other project edits on the full save path', () => {
+  const snapshot = workspace()
+  const site = add(snapshot, 'alpha')
+  const next = { ...site, aliases: [], mysqlPort: 13309 }
+  snapshot.runningProjects.push({ id: site.id, web: true, mysql: true })
+  assert.equal(projectSaveMode(site, next, snapshot), 'restartPorts')
+  assert.equal(projectSaveMode(site, { ...site, phpRuntime: legacy }, snapshot), 'php')
+  assert.equal(projectSaveMode(site, { ...site, pinned: false }, snapshot), 'save')
+  for (const change of [
+    { phpRuntime: legacy }, { aliases: ['second.localhost'] }, { mysql: false },
+    { mariadb: true }, { name: 'Renamed' }, { root: '/new/path' }, { pinned: false }, { port: 9090 },
+  ]) {
+    assert.equal(projectSaveMode(site, { ...next, ...change }, snapshot), 'stop')
+  }
+  snapshot.runningProjects = []
+  assert.equal(projectSaveMode(site, { ...next, name: 'Renamed' }, snapshot), 'save')
+  assert.equal(projectSaveMode(newProject(snapshot), next, snapshot), 'save')
+})
+
+test('busy database detection and suggestions handle other projects and external listeners', () => {
+  const snapshot = workspace()
+  const site = add(snapshot, 'alpha')
+  const server = snapshot.services.find((s) => s.id === 'mysql')
+  Object.assign(server, { port: 13306, issue: 'Port 13306 is busy.' })
+  assert.equal(busyDatabase(site, snapshot), 'mysql')
+  assert.equal(suggestedDatabasePorts(site, snapshot, 'mysql').mysqlPort, 13307)
+  server.missing = true
+  assert.equal(busyDatabase(site, snapshot), undefined)
+  assert.equal(suggestedDatabasePorts(site, snapshot, 'mysql').mysqlPort, 13306)
+  const second = add(snapshot, 'beta')
+  snapshot.runningProjects.push({ id: site.id, web: true, postgresql: true })
+  assert.equal(busyDatabase({ ...second, postgresPort: null }, snapshot), 'postgresql')
+  assert.equal(busyDatabase({ ...second, postgresql: false, postgresPort: null }, snapshot), undefined)
+})
+
+test('manual database sync is available only for managed CMS sites', () => {
+  assert.deepEqual(managedDatabaseConfig({ template: 'joomla' }), { name: 'Joomla', file: 'configuration.php' })
+  assert.deepEqual(managedDatabaseConfig({ template: 'wordpress' }), { name: 'WordPress', file: 'wp-config.php' })
+  assert.equal(managedDatabaseConfig({ template: 'php' }), undefined)
+  assert.equal(managedDatabaseConfig({}), undefined)
 })
 
 test('saving a PHP pin does not claim a stopped database or web server port', () => {

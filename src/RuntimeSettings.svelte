@@ -49,7 +49,7 @@
     trayAvailable: boolean
     launch: LaunchPreferences
     saveLaunch: (next: LaunchPreferences) => Promise<void>
-    editServices: () => void
+    editServices: (id?: 'mysql' | 'postgresql') => void
     platform: string
     disabled: boolean
     running: boolean
@@ -415,7 +415,7 @@
               {/if}
             </p>
             {#if launch.startServices}
-              <button class="text-btn project-link" onclick={editServices} {disabled}>
+              <button class="text-btn project-link" onclick={() => editServices()} {disabled}>
                 Project settings <Icon name="chevron-right" size="sm" />
               </button>
             {/if}
@@ -551,6 +551,8 @@
       {#key id}
         <ServiceOptions
           {id}
+          {project}
+          editPort={editServices}
           bind:draft
           {settings}
           disabled={busy}

@@ -20,6 +20,7 @@
     type Action,
     type Page,
     type Progress,
+    type ProjectSaveMode,
     type Theme,
   } from './workspace'
   import About from './About.svelte'
@@ -46,6 +47,7 @@
         project: Project
         enableMail?: boolean
         enableDatabase?: 'mysql' | 'postgresql'
+        focusDatabase?: 'mysql' | 'postgresql'
         focusPhp?: boolean
       }
     | { kind: 'details'; id: ServiceId }
@@ -107,6 +109,21 @@
   let notice = $state('')
   let noticeTimer: ReturnType<typeof setTimeout>
   let refreshId = 0
+  let startupSeconds = $state(0)
+  const waitingForDatabase = $derived(
+    (task?.title === 'Starting' || task?.title === 'Restarting') &&
+      task.services.some((id) => id === 'mysql' || id === 'postgresql'),
+  )
+
+  $effect(() => {
+    startupSeconds = 0
+    if (!desktop || error || (workspace && !waitingForDatabase)) return
+    const started = performance.now()
+    const timer = setInterval(() => {
+      startupSeconds = Math.floor((performance.now() - started) / 1000)
+    }, 1000)
+    return () => clearInterval(timer)
+  })
 
   $effect(() => {
     document.documentElement.dataset.theme = dark ? 'dark' : 'light'
@@ -411,19 +428,21 @@
     )
   }
 
-  function saveProject(project: Project, stopFirst: boolean) {
+  function saveProject(project: Project, mode: ProjectSaveMode) {
+    const portsOnly = mode === 'ports' || mode === 'restartPorts'
     void update(
       'Saving',
       async () => {
-        if (stopFirst && project.id) await api.control('stop', undefined, undefined, project.id)
+        if (portsOnly) return api.saveProjectPorts(project)
+        if (mode === 'stop') await api.control('stop', undefined, undefined, project.id)
         return api.saveProject(project)
       },
       () => {
         dismiss()
-        if (workspace?.webSetup && (!project.id || workspace.selected === project.id) && !tray) {
+        if (!portsOnly && workspace?.webSetup && (!project.id || workspace.selected === project.id) && !tray) {
           go('Settings', 'web')
         } else if (!project.id && !tray) go('Overview')
-        notify(project.id ? 'Project updated' : 'Project added')
+        notify(portsOnly ? 'Database ports saved' : project.id ? 'Project updated' : 'Project added')
       },
     )
   }
@@ -638,10 +657,17 @@
 
 {#snippet problem()}
   {#if error && !view}
+    {@const blocked = workspace?.services.find((s) =>
+      (s.id === 'mysql' || s.id === 'postgresql') && s.issue && !s.missing &&
+      !s.running && s.port && error.includes(String(s.port)))?.id}
     <div class="alert" role="alert">
       <Icon name="triangle-alert" size="lg" />
       <div class="grow break">{error}</div>
-      {#if workspace && page !== 'Settings'}
+      {#if current && !tray && (blocked === 'mysql' || blocked === 'postgresql')}
+        <button class="btn" {disabled} onclick={() => current && show({ kind: 'edit', project: current, focusDatabase: blocked })}>
+          Edit project port
+        </button>
+      {:else if workspace && page !== 'Settings'}
         <button class="btn" onclick={() => go('Settings')}>Settings</button>
       {/if}
       <button class="icon-btn" onclick={() => (error = '')} aria-label="Dismiss error"
@@ -855,6 +881,9 @@
         </div>
       </header>
       {@render problem()}
+      {#if waitingForDatabase && startupSeconds >= 8}
+        <p class="meta">Starting services · {startupSeconds}s elapsed. Database recovery after an unexpected shutdown can take a couple of minutes.</p>
+      {/if}
       {#if page === 'Overview'}
         {@render controls(data, project)}
         {#if project.mail || data.mailCount}
@@ -895,7 +924,9 @@
           {#key project.id + ':' + !!project.mariadb}
             <DatabaseTools
               snapshot={data} {project} {disabled} {toggle}
-              edit={() => show({ kind: 'edit', project })}
+              edit={(focusDatabase) => show({ kind: 'edit', project, focusDatabase })}
+              syncPort={() => update('Syncing', () => api.syncCmsPort(project.id),
+                () => notify('Database port synced'))}
               details={(id) => show({ kind: 'details', id })}
               {refresh} {notify} bind:busy={dataBusy}
             />
@@ -952,7 +983,7 @@
             trayAvailable={data.tray}
             launch={data.launch}
             {saveLaunch}
-            editServices={() => show({ kind: 'edit', project })}
+            editServices={(focusDatabase) => show({ kind: 'edit', project, focusDatabase })}
             {theme}
             {setTheme}
             managePins={() => show({ kind: 'pins' })}
@@ -985,6 +1016,7 @@
         project={p}
         enableMail={view.enableMail}
         enableDatabase={view.enableDatabase}
+        focusDatabase={view.focusDatabase}
         focusPhp={view.focusPhp}
         snapshot={data}
         {disabled}
@@ -1271,7 +1303,10 @@
         }}>Retry</button
       >
     {:else}
-      <p>Opening workspace…</p>
+      <p>Opening workspace…{startupSeconds >= 8 ? ' ' + startupSeconds + 's elapsed' : ''}</p>
+      {#if startupSeconds >= 8}
+        <small>Keep LiteAMP open while services start. After an unexpected shutdown, database recovery can take a couple of minutes.</small>
+      {/if}
     {/if}
   </div>
 {/if}

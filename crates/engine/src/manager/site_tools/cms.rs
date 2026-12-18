@@ -3,6 +3,31 @@
 use super::*;
 use crate::{Credentials, TemplateId};
 
+mod ports;
+
+/// Prepare all affected files before changing any project or workspace settings.
+/// An existing-folder project has no trusted template marker and is never edited.
+pub(crate) fn prepare_port_change(
+    project: &Project,
+    port: u16,
+) -> Result<Option<PortChange>, String> {
+    let (name, wp) = match project.template {
+        Some(TemplateId::Joomla) => ("configuration.php", false),
+        Some(TemplateId::Wordpress) => ("wp-config.php", true),
+        _ => return Ok(None),
+    };
+    let path = Path::new(&project.root).join(name);
+    let db = vault::existing_mysql(&project.id, port)?;
+    PortChange::prepare(path, wp, &db)
+}
+
+// Contains the original credentials. Keep it in memory only and out of logs.
+pub(crate) struct PortChange {
+    path: PathBuf,
+    original: String,
+    updated: String,
+}
+
 const CUSTOM:&str="The CMS configuration is customized or the original database is missing. Restore the standard LiteAMP connection settings before cloning.";
 fn quoted(value: &str) -> String {
     format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))

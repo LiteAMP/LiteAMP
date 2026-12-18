@@ -1305,6 +1305,76 @@ mod tests {
         );
     }
     #[test]
+    #[ignore = "requires Apache, PHP, MySQL, template archives and the OS credential store"]
+    fn managed_cms_port_changes() {
+        for id in [Joomla, Wordpress] {
+            let template = newest(id);
+            eprintln!("Testing {id:?} {} database ports", template.version);
+            let (_tmp, mut w, r) = fresh(id);
+            if let Some(dir) = std::env::var_os("LITEAMP_TEMPLATE_ARCHIVES") {
+                let path = template.archive_path(&w.home);
+                private_dir(path.parent().unwrap()).unwrap();
+                fs::copy(Path::new(&dir).join(path.file_name().unwrap()), &path).unwrap();
+            }
+            w.create_template(r, &|_| true).unwrap();
+            let site = w.cfg.current().clone();
+            let _cleanup = Cleanup(site.id.clone());
+            let file = Path::new(&site.root).join(if id == Joomla {
+                "configuration.php"
+            } else {
+                "wp-config.php"
+            });
+            let original = w.cfg.settings.mysql_port;
+            let check = |w: &Manager, port: u16| {
+                assert!(fs::read_to_string(&file)
+                    .unwrap()
+                    .contains(&format!("127.0.0.1:{port}")));
+                assert_eq!(w.credentials(ServiceId::Mysql).unwrap().port, port);
+                assert!(get(&site, "/").contains("Local demo"));
+            };
+            check(&w, original);
+            let busy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = busy.local_addr().unwrap().port();
+            let mut edit = site.clone();
+            edit.mysql_port = Some(port);
+            assert!(w.save_project_ports(edit.clone()).is_err());
+            check(&w, original);
+            drop(busy);
+            // Fail the final write after the new listener and CMS file are
+            // ready. Both must be rolled back to the old, usable endpoint.
+            let config = w.home.join("projects.json");
+            let backup = w.home.join("saved-settings");
+            fs::rename(&config, &backup).unwrap();
+            fs::create_dir(&config).unwrap();
+            assert!(w.save_project_ports(edit.clone()).is_err());
+            fs::remove_dir(&config).unwrap();
+            fs::rename(backup, config).unwrap();
+            check(&w, original);
+            w.save_project_ports(edit.clone()).unwrap();
+            check(&w, port);
+            // A project from a previous version may have an out-of-date host.
+            let updated = fs::read_to_string(&file).unwrap();
+            let stale = updated.replace(
+                &format!("127.0.0.1:{port}"),
+                &format!("127.0.0.1:{original}"),
+            );
+            fs::write(&file, stale).unwrap();
+            w.sync_cms_port(&site.id).unwrap();
+            check(&w, port);
+            edit.mysql_port = None;
+            w.save_project_ports(edit).unwrap();
+            check(&w, original);
+            w.stop_all().unwrap();
+            let mut settings = w.cfg.settings.clone();
+            settings.mysql_port = port;
+            w.save_settings(settings).unwrap();
+            w.control(Action::Start, None, None).unwrap();
+            check(&w, port);
+            w.stop_all().unwrap();
+        }
+    }
+
+    #[test]
     #[ignore = "requires Apache, PHP, MySQL and the OS credential store"]
     fn cloned_cms_sites_and_recovery() {
         for id in [Wordpress, Joomla] {

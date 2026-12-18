@@ -20,6 +20,12 @@ export const serviceNames = {
 } satisfies Record<ServiceId, string>
 
 export const databases = ['mysql', 'postgresql'] as const
+export const databasePortKeys = { mysql: 'mysqlPort', postgresql: 'postgresPort' } as const
+
+export function managedDatabaseConfig(project: Project) {
+  if (project.template === 'joomla') return { name: 'Joomla', file: 'configuration.php' }
+  if (project.template === 'wordpress') return { name: 'WordPress', file: 'wp-config.php' }
+}
 
 export function serviceName(id: ServiceId, project: Project) {
   return id === 'mysql' && project.mariadb ? 'MariaDB' : serviceNames[id]
@@ -124,6 +130,11 @@ export function projectPorts(p: Project, snapshot: Snapshot) {
 // Include stopped sites so the next launch does not depend on which site starts first.
 export function suggestedPorts(snapshot: Snapshot, projectId = '', reserved: number[] = []) {
   const used = new Set(reserved)
+  // The selected project also reports conflicts with programs outside LiteAMP.
+  for (const service of snapshot.services) {
+    if ((service.id === 'mysql' || service.id === 'postgresql') && service.port &&
+        service.issue && !service.missing && !service.running) used.add(service.port)
+  }
   for (const p of snapshot.projects) {
     if (p.id === projectId) continue
     const ports = projectPorts(p, snapshot)
@@ -217,6 +228,17 @@ export function runningPorts(snapshot: Snapshot, excludeId = '') {
   return owners
 }
 
+export function busyDatabase(project: Project, snapshot: Snapshot) {
+  if (!project.id) return
+  const owners = runningPorts(snapshot, project.id)
+  const ports = projectPorts(project, snapshot)
+  return databases.find((id) => project[id] && (
+    owners.has(ports[databasePortKeys[id]]) ||
+    (project.id === snapshot.selected && snapshot.services.some((s) =>
+      s.id === id && !s.running && !s.missing && s.issue))
+  ))
+}
+
 export function portConflict(
   p: Project,
   snapshot: Snapshot,
@@ -262,6 +284,36 @@ export function routingChanged(previous: Project, next: Project) {
     aliases.some((name, index) => name !== edited[index])
   )
 }
+
+// A port-only save can resume precisely the services that were already running.
+// Compare overrides too, even when a pinned number matches the current default.
+export function projectSaveMode(project: Project, next: Project, snapshot: Snapshot) {
+  if (!project.id) return 'save'
+  const portsChanged = databases.some((id) => {
+    const key = databasePortKeys[id]
+    return (project[key] ?? null) !== (next[key] ?? null)
+  })
+  const stackChanged = routingChanged(project, next) ||
+    project.root !== next.root || project.port !== next.port ||
+    project.https !== next.https || project.httpsPort !== next.httpsPort ||
+    project.mail !== next.mail || project.mailPort !== next.mailPort ||
+    project.mysql !== next.mysql || !!project.mariadb !== !!next.mariadb ||
+    project.postgresql !== next.postgresql
+  const phpChanged = project.phpRuntime?.php !== next.phpRuntime?.php ||
+    project.phpRuntime?.fpm !== next.phpRuntime?.fpm
+  const active = activeServices(project, snapshot)
+  if (portsChanged && !stackChanged && !phpChanged && project.name === next.name && project.pinned === next.pinned) {
+    const previous = projectPorts(project, snapshot)
+    const proposed = projectPorts(next, snapshot)
+    if (databases.some((id) => active?.[id] &&
+        previous[databasePortKeys[id]] !== proposed[databasePortKeys[id]])) return 'restartPorts'
+    return 'ports'
+  }
+  if (active && (portsChanged || stackChanged)) return 'stop'
+  if (active?.web && phpChanged) return 'php'
+  return 'save'
+}
+export type ProjectSaveMode = ReturnType<typeof projectSaveMode>
 
 function validDomain(host: string) {
   const labels = host.split('.')

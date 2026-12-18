@@ -209,6 +209,16 @@ async fn save_project(app: AppHandle, project: Project) -> Result<Snapshot> {
 }
 
 #[tauri::command]
+async fn save_project_ports(app: AppHandle, project: Project) -> Result<Snapshot> {
+    change(app, move |w| w.save_project_ports(project)).await
+}
+
+#[tauri::command]
+async fn sync_cms_port(app: AppHandle, project_id: String) -> Result<Snapshot> {
+    change(app, move |w| w.sync_cms_port(&project_id)).await
+}
+
+#[tauri::command]
 async fn discover_projects(app: AppHandle) -> Result<liteamp_engine::Discovery> {
     worker(move || with_workspace(&app, |w| Ok(w.discovery_scan()))?.scan()).await
 }
@@ -742,6 +752,8 @@ fn main() {
             control,
             stop_all,
             save_project,
+            save_project_ports,
+            sync_cms_port,
             choose_discovery_root,
             discover_projects,
             disable_discovery,

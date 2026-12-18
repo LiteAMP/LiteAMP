@@ -1,10 +1,11 @@
 <script lang="ts">
   import { untrack } from 'svelte'
   import type { Snapshot, Project, Service } from './api'
-  import { databases, serviceName, serviceStatus, errorText } from './workspace'
+  import { databasePortKeys, databases, managedDatabaseConfig, serviceName, serviceStatus, errorText } from './workspace'
   import { databaseTools, type Database, type QueryResult, type ToolActions } from './dataTools'
   import ServiceLogo from './ServiceLogo.svelte'
   import Icon from './Icon.svelte'
+  import Modal from './Modal.svelte'
   import Badge from './Badge.svelte'
   import DatabaseTables from './DatabaseTables.svelte'
   import QueryResults from './QueryResults.svelte'
@@ -17,6 +18,7 @@
     busy = $bindable(),
     toggle,
     edit,
+    syncPort,
     details,
     refresh,
     notify,
@@ -24,7 +26,8 @@
     snapshot: Snapshot
     project: Project
     toggle: (service: Service) => void
-    edit: () => void
+    edit: (id?: Database) => void
+    syncPort: () => void
     details: (id: Database) => void
   } = $props()
 
@@ -38,6 +41,8 @@
   const service = $derived(snapshot.services.find((s) => s.id === id))
   const api = $derived(databaseTools(project.id, id))
   const locked = $derived(disabled || busy)
+  const cms = $derived(id === 'mysql' ? managedDatabaseConfig(project) : undefined)
+  let confirmSync = $state(false)
 
   let drafts = $state({ mysql: '', postgresql: '' })
   let review = $state(false)
@@ -74,7 +79,7 @@
 <div class="stack databases">
   <div class="between">
     <div class="grow ell" title={project.root}><strong>{project.name}</strong></div>
-    <button class="btn settings" onclick={edit} disabled={locked}>
+    <button class="btn settings" onclick={() => edit(id)} disabled={locked}>
       <Icon name="settings-2" size="sm" />Project settings
     </button>
   </div>
@@ -100,8 +105,20 @@
     <section class="panel" aria-label="{engine} tools">
       <div class="toolbar row wrap">
         <div class="grow address">
-          <h3>127.0.0.1:{service.port}</h3>
+          <div class="row wrap">
+            <h3>127.0.0.1:{service.port}</h3>
+            <button class="text-btn" disabled={locked} onclick={() => edit(id)}
+              aria-label="Edit {engine} port">
+              {project[databasePortKeys[id]] == null ? 'Workspace default' : 'Custom port'}
+              <Icon name="pencil" size="sm" />
+            </button>
+          </div>
           <div class="meta">{project[id] ? 'Starts with the project' : 'Start to include in this project'}</div>
+          {#if cms}
+            <button class="text-btn sync" disabled={locked} onclick={() => (confirmSync = true)}>
+              Sync {cms.name} port
+            </button>
+          {/if}
         </div>
         <div class="row">
           <button class="btn" onclick={() => details(id)} disabled={locked}>
@@ -215,6 +232,21 @@
   {/if}
 </div>
 
+{#if confirmSync && cms && service}
+  <Modal title="Sync {cms.name} port" dismiss={() => (confirmSync = false)}>
+    <p class="break">
+      Update the database host in <code>{cms.file}</code> for <strong>{project.name}</strong>
+      to <code>127.0.0.1:{service.port}</code>?
+    </p>
+    <small>This keeps the {engine} port, database name, username and password unchanged.</small>
+    <div class="dialog-bottom">
+      <button class="btn" data-focus onclick={() => (confirmSync = false)}>Cancel</button>
+      <button class="btn primary" disabled={locked}
+        onclick={() => { confirmSync = false; syncPort() }}>Sync port</button>
+    </div>
+  </Modal>
+{/if}
+
 <style>
   .databases, .content { grid-template-columns: minmax(0, 1fr); }
   .databases { container-type: inline-size; }
@@ -231,6 +263,8 @@
   .engine .meta { margin-top: 3px; font-weight: 440; }
   .toolbar { padding: 19px 21px 11px; }
   .address { min-width: 178px; user-select: text; }
+  .address .text-btn { font-size: .83rem; gap: 4px; }
+  .address .sync { margin-top: 5px; }
   .address .meta, .transfer .meta { margin-top: 4px; }
   .sections { gap: 22px; padding: 0 21px; border-bottom: 1px solid var(--line); }
   .sections button {

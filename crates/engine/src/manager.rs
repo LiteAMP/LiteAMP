@@ -15,6 +15,7 @@ use std::{
 use uuid::Uuid;
 pub(crate) mod database_tools;
 mod php_extensions;
+mod ports;
 pub(crate) mod site_tools;
 pub(crate) mod templates;
 
@@ -383,7 +384,12 @@ impl Manager {
                     Some("The document root is missing. Edit the project to locate it.".into())
                 } else if id == ServiceId::Apache && !running && p.mail && !free(p.mail_port) {
                     Some(format!("SMTP port {} is busy. Choose a different mail port in Project settings.",p.mail_port))
-                } else if !running && (if id == ServiceId::Apache {conflict} else {port.is_some_and(|n| !free(n))}) {
+                } else if !running && matches!(id, ServiceId::Mysql | ServiceId::Postgresql) && port.is_some_and(|n| !free(n)) {
+                    Some(format!(
+                        "Port {} is busy or reserved. Retry after the other service stops, or edit this project's database port.",
+                        port.unwrap()
+                    ))
+                } else if !running && id == ServiceId::Apache && conflict {
                     Some(format!(
                         "Port {} is busy. Choose another port.",
                         port.unwrap()
@@ -515,7 +521,7 @@ impl Manager {
         settings.validate_paths()?;
         let mut cfg = self.cfg.clone();
         cfg.settings = settings;
-        self.commit(cfg)?;
+        self.commit_ports(cfg, None)?;
         self.record("LiteAMP", "Runtime settings saved.");
         Ok(())
     }
@@ -640,7 +646,7 @@ impl Manager {
         if let Some(id) = reload_php {
             return self.switch_php(&id, cfg);
         }
-        self.commit(cfg)?;
+        self.commit_ports(cfg, None)?;
         self.record("LiteAMP", "Project list saved.");
         Ok(())
     }
@@ -907,10 +913,8 @@ impl Manager {
             if requested && !Path::new(id.path(s)).is_file() {
                 return Err(format!("Set up {name} in Settings."));
             }
-            if requested && !free(port) {
-                return Err(format!(
-                    "{name} port {port} is busy. Choose another in Project settings."
-                ));
+            if requested {
+                crate::db::wait_for_port(name, port)?;
             }
         }
         private_dir(&work)?;

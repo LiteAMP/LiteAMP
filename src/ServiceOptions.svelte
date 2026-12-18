@@ -1,5 +1,6 @@
 <script module lang="ts">
-  import type { ServiceId, Settings } from './api'
+  import type { Project, ServiceId, Settings } from './api'
+  import { databasePortKeys as ports } from './workspace'
 
   const keys = {
     apache: 'apacheOptions',
@@ -8,7 +9,6 @@
     postgresql: 'postgresOptions',
   } as const
 
-  const ports = { mysql: 'mysqlPort', postgresql: 'postgresPort' } as const
   const logLevels = ['error', 'warn', 'info', 'debug'] as const
 
   type Common = { key: string; label: string; hint: string }
@@ -179,7 +179,7 @@
             key: 'mysqlPort',
             kind: 'number',
             label: 'Default MySQL / MariaDB port',
-            hint: 'Used on 127.0.0.1 unless the project has its own port.',
+            hint: 'Projects with their own port keep it when this default changes.',
             min: 1024,
             max: 65535,
           },
@@ -254,7 +254,7 @@
             key: 'postgresPort',
             kind: 'number',
             label: 'Default PostgreSQL port',
-            hint: 'Used on 127.0.0.1 unless the project has its own port.',
+            hint: 'Projects with their own port keep it when this default changes.',
             min: 1024,
             max: 65535,
           },
@@ -386,6 +386,8 @@
 
   let {
     id,
+    project,
+    editPort,
     draft = $bindable(),
     settings,
     disabled,
@@ -394,6 +396,8 @@
     edited,
   }: {
     id: ServiceId
+    project: Project
+    editPort: (id: 'mysql' | 'postgresql') => void
     draft: Settings
     settings: Settings
     disabled: boolean
@@ -495,10 +499,35 @@
               ></span>{/if}
           </label>
           <p id={inputId + '-hint'} class="meta">{field.hint}</p>
-          {#if changed && (field.key === 'mysqlPort' || field.key === 'postgresPort')}
-            <p class="meta note">
-              Check saved connection settings in WordPress, Joomla and other apps after changing this port.
-            </p>
+          {#if field.key === 'mysqlPort' || field.key === 'postgresPort'}
+            {@const key = field.key}
+            {@const database = key === 'mysqlPort' ? 'mysql' : 'postgresql'}
+            {@const pinned = project[key] != null}
+            <div class="row wrap project-port">
+              <span class="meta break">
+                <strong>{project.name}</strong> · {project[key] ?? settings[key]}
+                {#if pinned}
+                  · Custom port
+                {:else if changed && !problem}
+                  → {draft[key]} after saving
+                {:else}
+                  · Workspace default
+                {/if}
+              </span>
+              <button type="button" class="text-btn" {disabled} onclick={() => editPort(database)}>
+                Edit project port<Icon name="chevron-right" size="sm" />
+              </button>
+            </div>
+            {#if changed && !problem}
+              <p class="meta note">
+                {#if database === 'mysql'}
+                  LiteAMP updates managed Joomla and WordPress sites that use the default.
+                  Update other connections manually.
+                {:else}
+                  Update connection settings in apps that use the workspace default.
+                {/if}
+              </p>
+            {/if}
           {/if}
           {#if problem}<div id={inputId + '-error'} class="field-error">{problem}</div>{/if}
           {#if field.key === 'postMb' && problem && Number.isInteger(draft.phpOptions.uploadMb) && draft.phpOptions.uploadMb > 0 && draft.phpOptions.uploadMb <= 2048}
@@ -602,6 +631,13 @@
   .option .meta {
     margin-top: 2px;
   }
+  .project-port {
+    gap: 4px 12px;
+    margin-top: 6px;
+  }
+  .project-port .meta { margin: 0; }
+  .project-port strong { color: var(--ink); }
+  .project-port button { font-size: .83rem; gap: 2px; }
   .option .field-error {
     font-size: 0.82rem;
     margin-top: 4px;

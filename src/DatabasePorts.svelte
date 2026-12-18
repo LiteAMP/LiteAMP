@@ -1,7 +1,10 @@
 <script lang="ts">
   import type { Project, Snapshot } from './api'
   import { untrack } from 'svelte'
-  import { needsRuntime, projectPorts, serviceName, suggestedDatabasePorts } from './workspace'
+  import {
+    databasePortKeys, databases, managedDatabaseConfig, needsRuntime, projectPorts, serviceName,
+    suggestedDatabasePorts,
+  } from './workspace'
   import Icon from './Icon.svelte'
 
   let {
@@ -24,17 +27,14 @@
   const engine = $derived(serviceName('mysql', draft))
   const initialized = $derived(project.id === snapshot.selected && snapshot.mysqlInitialized)
   const previous = $derived(projectPorts(project, snapshot))
-  const changed = $derived(
-    project.id &&
-      ((project.mysql && draft.mysql && previous.mysqlPort !== current.mysqlPort) ||
-        (project.postgresql && draft.postgresql && previous.postgresPort !== current.postgresPort)),
-  )
+  const fields = $derived(databases.filter((id) => draft[id] || focus === id))
+  const cms = $derived(managedDatabaseConfig(project))
   let open = $state(untrack(() => !!focus))
 
-  function suggest() {
-    const ports = suggestedDatabasePorts(draft, snapshot)
-    if (draft.mysql) draft.mysqlPort = ports.mysqlPort
-    if (draft.postgresql) draft.postgresPort = ports.postgresPort
+  function suggest(id: (typeof databases)[number]) {
+    const key = databasePortKeys[id]
+    const port = suggestedDatabasePorts({ ...draft, [id]: true }, snapshot, id)[key]
+    draft[key] = port === snapshot.settings[key] ? null : port
   }
 </script>
 
@@ -63,47 +63,67 @@
     >
       <Icon name={open ? 'chevron-down' : 'chevron-right'} size="sm" />
       Database ports
-      {#if draft.mysql}<span>{engine} {current.mysqlPort}</span>{/if}
-      {#if draft.postgresql}<span>PostgreSQL {current.postgresPort}</span>{/if}
+      {#if !open}
+        {#each fields as id}
+          {@const key = databasePortKeys[id]}
+          <span>{serviceName(id, draft)} {current[key]} · {draft[key] == null ? 'Default' : 'Custom'}</span>
+        {/each}
+      {/if}
     </button>
   {/if}
   {#if expanded || open}
-    <div class="port-fields">
-      {#if draft.mysql}
-        <label class="field">
-          {engine} port
+    {#each fields as id (id)}
+      {@const key = databasePortKeys[id]}
+      {@const name = serviceName(id, draft)}
+      {@const inherited = draft[key] == null}
+      {@const service = snapshot.services.find((s) => s.id === id)}
+      <div class="port-field">
+        <label class="field" for={key}>{name} port</label>
+        <div class="port-input row">
           <input
+            id={key}
             type="number"
             min="1024"
             max="65535"
-            placeholder={String(snapshot.settings.mysqlPort)}
-            data-focus={focus === 'mysql' ? '' : undefined}
-            bind:value={draft.mysqlPort}
+            placeholder={String(snapshot.settings[key])}
+            data-focus={focus === id ? '' : undefined}
+            aria-describedby={key + '-scope'}
+            bind:value={draft[key]}
             {disabled}
           />
-        </label>
+          <button class="btn" type="button" aria-label="Suggest {name} port" {disabled} onclick={() => suggest(id)}>
+            Suggest
+          </button>
+        </div>
+        <div id={key + '-scope'} class="port-scope row wrap">
+          <small>{inherited ? 'Workspace default · ' + current[key] : 'Custom port'}</small>
+          {#if !inherited}
+            <button type="button" class="text-btn" aria-label="Use default {name} port {snapshot.settings[key]}"
+              {disabled} onclick={() => { draft[key] = null; document.getElementById(key)?.focus() }}>
+              Use default ({snapshot.settings[key]})
+            </button>
+          {/if}
+        </div>
+      </div>
+      {#if project.id === snapshot.selected && service?.issue && !service.missing && !service.running && service.port === current[key]}
+        <small class="note break">{service.issue}</small>
       {/if}
-      {#if draft.postgresql}
-        <label class="field">
-          PostgreSQL port
-          <input
-            type="number"
-            min="1024"
-            max="65535"
-            placeholder={String(snapshot.settings.postgresPort)}
-            data-focus={focus === 'postgresql' ? '' : undefined}
-            bind:value={draft.postgresPort}
-            {disabled}
-          />
-        </label>
-      {/if}
-      <button class="btn" type="button" {disabled} onclick={suggest}>Suggest ports</button>
-    </div>
-    <small>Leave blank to use the workspace default. Running sites need separate database ports.</small>
+    {/each}
+    <small>Running sites need separate database ports.</small>
   {/if}
-  {#if changed}
-    <small class="note">Update your site’s database configuration to match the new port.</small>
-  {/if}
+  {#each databases as id}
+    {@const key = databasePortKeys[id]}
+    {#if project.id && previous[key] !== current[key]}
+      <small class="note">
+        {serviceName(id, draft)} {previous[key]} → {current[key]}.
+        {#if id === 'mysql' && cms}
+          LiteAMP will update {cms.name}’s database port in {cms.file}.
+        {:else}
+          Update your site’s database connection after saving.
+        {/if}
+      </small>
+    {/if}
+  {/each}
 </div>
 
 <style>
@@ -129,14 +149,30 @@
     color: var(--ink);
     font-weight: 550;
   }
-  .port-fields {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 12px;
-    align-items: end;
+  .port-field {
+    display: grid;
+    grid-template-columns: minmax(120px, 1fr) minmax(0, 195px);
+    align-items: center;
+    gap: 4px 10px;
+    background: var(--subtle);
+    padding: 12px 14px;
+    border-radius: 10px;
   }
-  .port-fields label {
-    flex: 1 1 120px;
+  .port-input {
+    grid-area: 1 / 2 / 3 / 3;
+    flex-wrap: nowrap;
+  }
+  .port-input input { flex: 1; font-variant-numeric: tabular-nums; }
+  .port-input input::placeholder { color: var(--ink); opacity: 1; }
+  .port-scope {
+    gap: 4px 10px;
+  }
+  .port-scope button {
+    font-size: .83rem;
+  }
+  @media (max-width: 490px) {
+    .port-field { grid-template-columns: minmax(0, 1fr); gap: 7px; }
+    .port-input { grid-area: auto; }
   }
   .btn {
     min-height: 42px;

@@ -403,6 +403,54 @@ fn rejects_private_document_roots_and_ancestors() {
 }
 
 #[test]
+fn database_port_overrides_can_be_cleared_and_follow_later_settings_changes() {
+    let (_tmp, mut w) = workspace();
+    w.save_project(project(&w)).unwrap();
+    let original = w.cfg.current().clone();
+    let mut edit = original.clone();
+    edit.mysql_port = Some(13308);
+    edit.postgres_port = Some(15435);
+    edit.name = "stale form data".into();
+    w.save_project_ports(edit).unwrap();
+    assert_eq!(w.cfg.current().name, original.name);
+    let mut defaults = w.cfg.settings.clone();
+    defaults.mysql_port = 13309;
+    defaults.postgres_port = 15436;
+    w.save_settings(defaults.clone()).unwrap();
+    assert_eq!(w.snapshot().services[2].port, Some(13308));
+    assert_eq!(w.snapshot().services[3].port, Some(15435));
+    w.save_project_ports(original.clone()).unwrap();
+    assert_eq!(w.cfg.current(), &original);
+    defaults.mysql_port = 13306;
+    w.save_settings(defaults).unwrap();
+    let home = w.home.clone();
+    drop(w);
+    let mut reopened = Manager::open(home).unwrap();
+    assert_eq!(reopened.snapshot().services[2].port, Some(13306));
+    assert_eq!(reopened.snapshot().services[3].port, Some(15436));
+}
+
+#[test]
+fn port_changes_reject_invalid_settings_and_never_rewrite_imported_configs() {
+    let (_tmp, mut w) = workspace();
+    w.save_project(project(&w)).unwrap();
+    let mut p = w.cfg.current().clone();
+    let file = Path::new(&p.root).join("configuration.php");
+    fs::write(&file, "custom database configuration").unwrap();
+    p.mysql_port = Some(p.port);
+    assert!(w.save_project_ports(p.clone()).is_err());
+    assert!(w.cfg.current().mysql_port.is_none());
+    p.mysql_port = Some(13308);
+    w.save_project_ports(p.clone()).unwrap();
+    assert!(w.sync_cms_port(&p.id).is_err());
+    assert!(w.sync_cms_port("stale").is_err());
+    assert_eq!(
+        fs::read_to_string(file).unwrap(),
+        "custom database configuration"
+    );
+}
+
+#[test]
 fn occupied_web_port_offers_an_unassigned_alternative() {
     let (_scratch, mut manager) = workspace();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();

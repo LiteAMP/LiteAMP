@@ -27,6 +27,15 @@ fn random() -> String {
     Uuid::new_v4().simple().to_string()
 }
 
+// Editing a CMS port must never initialize or replace a missing credential.
+pub(crate) fn existing_mysql(id: &str, port: u16) -> Result<Credentials, String> {
+    let secret = entry(id, Engine::MySql)?.get_password().map_err(|e| match e {
+        Error::NoEntry => "Restore the original database credentials in the system credential store before updating the CMS connection.",
+        _ => "Unlock the system credential store before updating the CMS connection.",
+    })?;
+    Ok(decode(id, port, &secret)?.project)
+}
+
 pub(crate) fn access(id: &str, engine: Engine, port: u16, work: &Path) -> Result<Access, String> {
     let item = entry(id, engine)?;
     let secret=match item.get_password(){
@@ -42,8 +51,13 @@ pub(crate) fn access(id: &str, engine: Engine, port: u16, work: &Path) -> Result
         Err(Error::NoEntry)=>return Err("The original database credentials are missing. Restore them in the system credential store before starting this database.".into()),
         Err(e)=>return Err(format!("Unlock your system credential store and try again. {e}"))
     };
+    decode(id, port, &secret)
+}
+
+fn decode(id: &str, port: u16, secret: &str) -> Result<Access, String> {
     let (password, admin) = secret
         .split_once(':')
+        .filter(|(password, admin)| !password.is_empty() && !admin.is_empty())
         .ok_or("Stored credentials are incomplete.")?;
     Ok(Access {
         project: Credentials {

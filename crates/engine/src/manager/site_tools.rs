@@ -17,7 +17,7 @@ use std::{
 use uuid::Uuid;
 
 mod clone;
-mod cms;
+pub(super) mod cms;
 mod files;
 #[cfg(test)]
 mod tests;
