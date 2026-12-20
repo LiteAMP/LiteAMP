@@ -1,4 +1,4 @@
-import type { Project, Service, ServiceId, Snapshot, TemplateId } from './api'
+import type { Project, RunningProject, Service, ServiceId, Snapshot, TemplateId } from './api'
 
 export const templateNames = {
   wordpress: 'WordPress',
@@ -93,8 +93,12 @@ export function projectIssue(project: Project, snapshot: Snapshot) {
   })?.issue
 }
 
-export function projectStatus(project: Project, snapshot: Snapshot, pending: Progress | null): Status {
-  const active = activeServices(project, snapshot)
+export function projectStatus(
+  project: Project,
+  snapshot: Snapshot,
+  pending: Progress | null,
+  active: RunningProject | null = activeServices(project, snapshot) ?? null,
+): Status {
   if (pending && (pending.projectId === project.id || (pending.allProjects && active))) {
     return { label: pending.title, tone: 'busy' }
   }
@@ -220,11 +224,14 @@ export function siteUrl(project: Project, secure = project.https) {
   return (secure ? 'https://' : 'http://') + (project.host || '127.0.0.1') + suffix
 }
 
-export function runningPorts(snapshot: Snapshot, excludeId = '') {
+// Build both lookups once per snapshot, including database-only projects.
+export function indexRunningProjects(snapshot: Snapshot, excludeId = '') {
+  const byId = new Map(snapshot.runningProjects.map((p) => [p.id, p]))
+  if (excludeId) byId.delete(excludeId)
   const owners = new Map<number, Project>()
+  if (!byId.size) return { byId, owners }
   for (const p of snapshot.projects) {
-    if (p.id === excludeId) continue
-    const active = activeServices(p, snapshot)
+    const active = byId.get(p.id)
     if (!active) continue
     const ports = projectPorts(p, snapshot)
     if (active.web) {
@@ -235,12 +242,12 @@ export function runningPorts(snapshot: Snapshot, excludeId = '') {
     if (active.mysql) owners.set(ports.mysqlPort, p)
     if (active.postgresql) owners.set(ports.postgresPort, p)
   }
-  return owners
+  return { byId, owners }
 }
 
 export function busyDatabase(project: Project, snapshot: Snapshot) {
   if (!project.id) return
-  const owners = runningPorts(snapshot, project.id)
+  const { owners } = indexRunningProjects(snapshot, project.id)
   const ports = projectPorts(project, snapshot)
   return databases.find((id) => project[id] && (
     owners.has(ports[databasePortKeys[id]]) ||
@@ -252,9 +259,10 @@ export function busyDatabase(project: Project, snapshot: Snapshot) {
 export function portConflict(
   p: Project,
   snapshot: Snapshot,
-  owners = runningPorts(snapshot, p.id),
+  owners = indexRunningProjects(snapshot, p.id).owners,
   original?: Project,
 ): string {
+  if (!owners.size) return ''
   const { mysqlPort, postgresPort } = projectPorts(p, snapshot)
   // Editing a PHP pin or name does not start a site's inactive services.
   // Keep checking all ports at launch, and newly requested bindings on save.

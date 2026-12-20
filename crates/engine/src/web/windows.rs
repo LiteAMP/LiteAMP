@@ -22,6 +22,10 @@ use windows_sys::Win32::System::{
 // Windows allows a loopback bind to shadow some wildcard listeners, including
 // Apache instances using SO_REUSEADDR. Don't divert their loopback traffic.
 pub(crate) fn loopback_occupied(port: u16) -> bool {
+    loopback_listeners().contains(&port)
+}
+
+pub(crate) fn loopback_listeners() -> Vec<u16> {
     use std::mem::{offset_of, size_of};
     use windows_sys::Win32::{
         Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR},
@@ -54,17 +58,20 @@ pub(crate) fn loopback_occupied(port: u16) -> bool {
                 count,
             )
         };
-        return rows.iter().any(|row| {
-            // SAFETY: The union contains the documented integer TCP state.
-            let state = unsafe { row.Anonymous.State };
-            state == MIB_TCP_STATE_LISTEN
-                && (row.dwLocalAddr == 0
-                    || row.dwLocalAddr.to_ne_bytes() == Ipv4Addr::LOCALHOST.octets())
-                && u16::from_be(row.dwLocalPort as u16) == port
-        });
+        return rows
+            .iter()
+            .filter_map(|row| {
+                // SAFETY: The union contains the documented integer TCP state.
+                let state = unsafe { row.Anonymous.State };
+                (state == MIB_TCP_STATE_LISTEN
+                    && (row.dwLocalAddr == 0
+                        || row.dwLocalAddr.to_ne_bytes() == Ipv4Addr::LOCALHOST.octets()))
+                .then(|| u16::from_be(row.dwLocalPort as u16))
+            })
+            .collect();
     }
     // Keep the actual bind check as a fallback if the TCP table is unavailable.
-    false
+    Vec::new()
 }
 
 pub(super) const EXTRA_MODULES: &[&str] = &[];

@@ -53,25 +53,22 @@ pub(crate) fn check_legacy_runtime(dir: &Path) -> Result<(), String> {
 }
 
 pub(crate) fn php_version(php: &str) -> String {
-    let path = Path::new(php);
-    for candidate in [Some(path), path.canonicalize().ok().as_deref()]
-        .into_iter()
-        .flatten()
-    {
+    fn label(candidate: &Path) -> Option<String> {
         if let Some(version) = candidate
             .file_name()
             .and_then(|name| name.to_str())
             .and_then(|name| name.strip_prefix("php"))
             .filter(|v| version_numbers(v).is_some())
         {
-            return version.to_string();
+            return Some(version.to_string());
         }
         let label = known_version(&candidate.to_string_lossy());
-        if version_numbers(&label).is_some() {
-            return label;
-        }
+        version_numbers(&label).map(|_| label)
     }
-    "—".into()
+    let path = Path::new(php);
+    label(path)
+        .or_else(|| path.canonicalize().ok().as_deref().and_then(label))
+        .unwrap_or_else(|| "—".into())
 }
 
 impl Manager {

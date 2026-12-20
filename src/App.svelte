@@ -30,13 +30,8 @@
   import Details from './Details.svelte'
   import Icon from './Icon.svelte'
   import LogList from './LogList.svelte'
-  import LocalWeb from './LocalWeb.svelte'
-  import Mail from './Mail.svelte'
   import Logs from './Logs.svelte'
   import Modal from './Modal.svelte'
-  import ProjectEditor from './ProjectEditor.svelte'
-  import Projects from './Projects.svelte'
-  import RuntimeSettings from './RuntimeSettings.svelte'
 
   type View =
     | { kind: 'keys' | 'close' | 'switch' | 'pins' | 'about' | 'search' | 'stopWeb' | 'stopAll' }
@@ -706,20 +701,6 @@
   />
 {/snippet}
 
-{#snippet renderWebSettings(data: Snapshot, project: Project)}
-  {#key JSON.stringify([project.id, project.host, project.https, reviewWeb])}
-    <LocalWeb
-      {project}
-      {disabled}
-      setup={data.webSetup}
-      review={reviewWeb}
-      edit={() => show({ kind: 'edit', project })}
-      {refresh}
-      {notify}
-    />
-  {/key}
-{/snippet}
-
 {#if workspace && current}
   {@const data = workspace}
   {@const project = current}
@@ -908,20 +889,26 @@
         </div>
         <LogList logs={data.logs.slice(0, 3)} />
       {:else if page === 'Projects'}
-        <Projects
-          snapshot={data}
-          {pending}
-          bind:discoveryOpen
-          {saveDiscovery}
-          {openSite}
-          {select}
-          {pin}
-          {editPhp}
-          {runProject}
-          {openTools}
-          edit={(project) => show({ kind: 'edit', project })}
-          stopAll={() => stopAll()}
-        />
+        {#await import('./Projects.svelte')}
+          <p class="meta" role="status">Opening projects…</p>
+        {:then { default: Projects }}
+          <Projects
+            snapshot={data}
+            {pending}
+            bind:discoveryOpen
+            {saveDiscovery}
+            {openSite}
+            {select}
+            {pin}
+            {editPhp}
+            {runProject}
+            {openTools}
+            edit={(project) => show({ kind: 'edit', project })}
+            stopAll={() => stopAll()}
+          />
+        {:catch err}
+          <p class="field-error break" role="alert">{errorText(err)}</p>
+        {/await}
       {:else if page === 'Databases' && databaseModule}
         {#await databaseModule}
           <p class="meta" role="status">Opening databases…</p>
@@ -940,18 +927,25 @@
           <p class="field-error" role="alert">{errorText(err)}</p>
         {/await}
       {:else if page === 'Mail'}
-        {#key project.id}
-          <Mail
-            {project}
-            count={data.mailCount}
-            running={data.mailRunning}
-            {disabled}
-            edit={(enableMail) => show({ kind: 'edit', project, enableMail })}
-            start={() => run('start', 'apache')}
-            {refresh}
-            {notify}
-          />
-        {/key}
+        {#await import('./Mail.svelte')}
+          <p class="meta" role="status">Opening mail…</p>
+        {:then { default: Mail }}
+          {#key project.id}
+            <Mail
+              {project}
+              count={data.mailCount}
+              latestId={data.latestMailId}
+              running={data.mailRunning}
+              {disabled}
+              edit={(enableMail) => show({ kind: 'edit', project, enableMail })}
+              start={() => run('start', 'apache')}
+              {refresh}
+              {notify}
+            />
+          {/key}
+        {:catch err}
+          <p class="field-error break" role="alert">{errorText(err)}</p>
+        {/await}
       {:else if page === 'Logs'}
         <Logs entries={data.logs} save={(text) => request(() => api.exportLogs(text))} />
       {/if}
@@ -979,62 +973,76 @@
       {/if}
       {#if page === 'Settings' || settingsEdited}
         <div hidden={page !== 'Settings'}>
-          <RuntimeSettings
-            bind:section
-            bind:phpTab
-            snapshot={data}
-            bind:hasEdits={settingsEdited}
-            {project}
-            trayAvailable={data.tray}
-            launch={data.launch}
-            {saveLaunch}
-            switchProject={() => show({ kind: 'switch' })}
-            editServices={(focusDatabase) => show({ kind: 'edit', project, focusDatabase })}
-            {theme}
-            {setTheme}
-            managePins={() => show({ kind: 'pins' })}
-            composer={() => go('Composer')}
-            about={() => show({ kind: 'about' })}
-            platform={data.platform}
-            settings={data.settings}
-            {disabled}
-            {running}
-            installing={task?.title === 'Installing' ? task.services[0] : undefined}
-            {install}
-            stop={() => stopAll()}
-            save={(settings) =>
-              update(
-                'Saving',
-                () => api.saveSettings(settings),
-                () => notify('Runtime settings saved'),
-              )}
-          >
-            {#snippet localWeb()}{@render renderWebSettings(data, project)}{/snippet}
-          </RuntimeSettings>
+          {#await import('./RuntimeSettings.svelte')}
+            <p class="meta" role="status">Opening settings…</p>
+          {:then { default: RuntimeSettings }}
+            <RuntimeSettings
+              {reviewWeb}
+              {refresh}
+              {notify}
+              bind:section
+              bind:phpTab
+              snapshot={data}
+              bind:hasEdits={settingsEdited}
+              {project}
+              trayAvailable={data.tray}
+              launch={data.launch}
+              {saveLaunch}
+              switchProject={() => show({ kind: 'switch' })}
+              editServices={(focusDatabase) => show({ kind: 'edit', project, focusDatabase })}
+              {theme}
+              {setTheme}
+              managePins={() => show({ kind: 'pins' })}
+              composer={() => go('Composer')}
+              about={() => show({ kind: 'about' })}
+              platform={data.platform}
+              settings={data.settings}
+              {disabled}
+              {running}
+              installing={task?.title === 'Installing' ? task.services[0] : undefined}
+              {install}
+              stop={() => stopAll()}
+              save={(settings) =>
+                update(
+                  'Saving',
+                  () => api.saveSettings(settings),
+                  () => notify('Runtime settings saved'),
+                )}
+            />
+          {:catch err}
+            <p class="field-error break" role="alert">{errorText(err)}</p>
+          {/await}
         </div>
       {/if}
     </main>
   {/if}
   <div class:in-tray={tray}>
     {#if view?.kind === 'edit'}
-      {@const p = view.project}
-      <ProjectEditor
-        project={p}
-        enableMail={view.enableMail}
-        enableDatabase={view.enableDatabase}
-        focusDatabase={view.focusDatabase}
-        focusPhp={view.focusPhp}
-        snapshot={data}
-        {disabled}
-        {dismiss}
-        {error}
-        save={saveProject}
-        create={createTemplate}
-        creating={task?.title === 'Creating'}
-        settings={() => go('Settings', 'runtimes')}
-        clearError={() => (error = '')}
-        remove={() => show({ kind: 'remove', project: p })}
-      />
+      {@const editor = view}
+      {@const title = editor.project.id ? 'Project settings' : 'Add project'}
+      {#await import('./ProjectEditor.svelte')}
+        <Modal {title} {dismiss}><p role="status">Opening project editor…</p></Modal>
+      {:then { default: ProjectEditor }}
+        <ProjectEditor
+          project={editor.project}
+          enableMail={editor.enableMail}
+          enableDatabase={editor.enableDatabase}
+          focusDatabase={editor.focusDatabase}
+          focusPhp={editor.focusPhp}
+          snapshot={data}
+          {disabled}
+          {dismiss}
+          {error}
+          save={saveProject}
+          create={createTemplate}
+          creating={task?.title === 'Creating'}
+          settings={() => go('Settings', 'runtimes')}
+          clearError={() => (error = '')}
+          remove={() => show({ kind: 'remove', project: editor.project })}
+        />
+      {:catch err}
+        <Modal {title} {dismiss}><p class="break" role="alert">{errorText(err)}</p></Modal>
+      {/await}
     {:else if view?.kind === 'created' && view.id === project.id}
       {@const admin = adminUrl(project)}
       {@const ready = data.services.some((s) => s.id === 'apache' && s.running)}

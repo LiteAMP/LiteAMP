@@ -23,11 +23,11 @@ use unix as platform;
 #[cfg(windows)]
 use windows as platform;
 #[cfg(windows)]
-pub(crate) use windows::loopback_occupied;
-#[cfg(windows)]
 pub(crate) use windows::terminal_ini;
 #[cfg(windows)]
 pub(crate) use windows::{extension_ini, job};
+#[cfg(windows)]
+pub(crate) use windows::{loopback_listeners, loopback_occupied};
 #[cfg(unix)]
 pub(crate) fn loopback_occupied(_port: u16) -> bool {
     // A bind to loopback already detects wildcard TCP listeners on Unix.

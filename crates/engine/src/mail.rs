@@ -5,15 +5,19 @@ use mail_parser::{MessageParser, PartKind};
 use serde::Serialize;
 use std::{
     collections::VecDeque,
+    future::{poll_fn, Future},
     io::{self, BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, Shutdown, TcpListener, TcpStream},
+    pin::Pin,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, MutexGuard,
     },
+    task::Poll,
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
 pub(crate) const MAX_MESSAGE: usize = 5 * 1024 * 1024;
@@ -145,7 +149,25 @@ impl Inbox {
     }
 
     pub fn latest_id(&self) -> Option<String> {
-        self.messages().front().map(|m| m.summary.id.clone())
+        self.status().1
+    }
+
+    pub(crate) fn status(&self) -> (usize, Option<String>) {
+        let messages = self.messages();
+        (
+            messages.len(),
+            messages.front().map(|m| m.summary.id.clone()),
+        )
+    }
+
+    pub(crate) fn update_latest(&self, previous: &mut Option<String>) -> bool {
+        let messages = self.messages();
+        let newest = messages.front().map(|m| &m.summary.id);
+        if newest == previous.as_ref() {
+            return false;
+        }
+        *previous = newest.cloned();
+        true
     }
 
     pub fn read(&self, id: &str) -> Result<MailMessage, String> {
@@ -191,30 +213,43 @@ impl Inbox {
             .map_err(|e| format!("Cannot listen for test mail on 127.0.0.1:{port}. {e}"))?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-        let stopping = Arc::new(AtomicBool::new(false));
-        let stop = stopping.clone();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .map_err(|e| format!("Cannot start the mail tester. {e}"))?;
+        let listener = {
+            let _guard = runtime.enter();
+            tokio::net::TcpListener::from_std(listener).map_err(|e| e.to_string())?
+        };
+        let (stop, stopped) = oneshot::channel();
         let inbox = self.clone();
         let worker = thread::Builder::new()
             .name("mail-capture".into())
-            .spawn(move || inbox.serve(listener, stop))
+            .spawn(move || runtime.block_on(inbox.serve(listener, stopped)))
             .map_err(|e| format!("Cannot start the mail tester. {e}"))?;
         Ok(MailServer {
             port,
-            stopping,
+            stop: Some(stop),
             worker: Some(worker),
         })
     }
 
-    fn serve(&self, listener: TcpListener, stopping: Arc<AtomicBool>) {
+    async fn serve(&self, listener: tokio::net::TcpListener, mut stopped: oneshot::Receiver<()>) {
+        let stopping = Arc::new(AtomicBool::new(false));
         let mut clients: Vec<JoinHandle<()>> = Vec::new();
-        while !stopping.load(Ordering::Acquire) {
-            clients.retain(|handle| !handle.is_finished());
-            let mut socket = match listener.accept() {
+        // Sleep until a connection or shutdown. Give shutdown priority even if
+        // clients keep connecting while the project is stopping.
+        while let Some(connection) = poll_fn(|cx| {
+            if Pin::new(&mut stopped).poll(cx).is_ready() {
+                Poll::Ready(None)
+            } else {
+                listener.poll_accept(cx).map(Some)
+            }
+        })
+        .await
+        {
+            let socket = match connection {
                 Ok((socket, _)) => socket,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    thread::park_timeout(Duration::from_millis(75));
-                    continue;
-                }
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -227,9 +262,10 @@ impl Inbox {
                 }
                 Err(_) => break,
             };
-            if socket.set_nonblocking(true).is_err() {
+            let Ok(mut socket) = socket.into_std() else {
                 continue;
-            }
+            };
+            clients.retain(|handle| !handle.is_finished());
             if clients.len() == MAX_CONNECTIONS {
                 let _ = socket.write_all(b"421 Too many connections\r\n");
                 continue;
@@ -257,7 +293,7 @@ impl Inbox {
 
 pub struct MailServer {
     port: u16,
-    stopping: Arc<AtomicBool>,
+    stop: Option<oneshot::Sender<()>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -272,9 +308,10 @@ impl MailServer {
 
 impl Drop for MailServer {
     fn drop(&mut self) {
-        self.stopping.store(true, Ordering::Release);
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
         if let Some(worker) = self.worker.take() {
-            worker.thread().unpark();
             let _ = worker.join();
         }
     }
@@ -538,31 +575,62 @@ mod tests {
     }
 
     #[test]
+    fn idle_listener_stops_without_a_client_and_can_rebind() {
+        let inbox = Inbox::default();
+        let server = inbox.listen(0).unwrap();
+        let port = server.port();
+        let (done, finished) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            drop(server);
+            done.send(()).unwrap();
+        });
+        finished.recv_timeout(Duration::from_secs(2)).unwrap();
+        worker.join().unwrap();
+        let restarted = inbox.listen(port).unwrap();
+        let mut greeting = [0; GREETING.len()];
+        connect(&restarted).read_exact(&mut greeting).unwrap();
+        assert_eq!(greeting, GREETING);
+    }
+
+    #[test]
     fn stopping_closes_partial_connections_and_releases_port() {
         let inbox = Inbox::default();
         let server = inbox.listen(0).unwrap();
-        let mut client = connect(&server);
-        let mut greeting = [0u8; GREETING.len()];
-        client.read_exact(&mut greeting).unwrap();
-        assert_eq!(greeting, GREETING);
-        client.write_all(b"HELO unfinished").unwrap();
+        let mut clients = Vec::new();
+        for _ in 0..MAX_CONNECTIONS {
+            let mut client = connect(&server);
+            let mut greeting = [0u8; GREETING.len()];
+            client.read_exact(&mut greeting).unwrap();
+            assert_eq!(greeting, GREETING);
+            client.write_all(b"HELO unfinished").unwrap();
+            clients.push(client);
+        }
+        let mut reply = String::new();
+        connect(&server).read_to_string(&mut reply).unwrap();
+        assert_eq!(reply, "421 Too many connections\r\n");
         let port = server.port();
         assert!(Inbox::default().listen(port).is_err());
         let start = Instant::now();
         drop(server);
         assert!(start.elapsed() < Duration::from_secs(2));
         assert!(inbox.listen(port).is_ok());
+        assert!(inbox.is_empty());
     }
 
     #[test]
     fn evicts_oldest_messages_at_count_and_storage_limits() {
         let inbox = Inbox::default();
+        let mut latest = None;
+        assert!(!inbox.update_latest(&mut latest));
         for i in 0..=MAX_MESSAGES {
             inbox.capture(MailMessage::decode(
                 i.to_string(),
                 &[],
                 b"Subject: Hi\r\n\r\nBody",
             ));
+            assert!(inbox.update_latest(&mut latest));
+            assert!(!inbox.update_latest(&mut latest));
+            assert_eq!(inbox.status(), ((i + 1).min(MAX_MESSAGES), latest.clone()));
         }
         assert_eq!(inbox.len(), MAX_MESSAGES);
         assert_eq!(inbox.list().last().unwrap().from, "1");

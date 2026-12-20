@@ -3,22 +3,15 @@ use super::*;
 impl Manager {
     pub(super) fn assign_clone_ports(&self, p: &mut Project) -> Result<(), String> {
         let s = &self.cfg.settings;
-        let mut used = HashSet::new();
+        let mut ports = ProjectPorts::default();
         for other in &self.cfg.projects {
-            let settings = other.settings(s);
-            used.extend([
-                other.port,
-                other.https_port,
-                other.mail_port,
-                settings.mysql_port,
-                settings.postgres_port,
-            ]);
+            ports.reserve(other, s.mysql_port, s.postgres_port);
         }
-        p.port = claim(&mut used, 8080, true)?;
-        p.https_port = claim(&mut used, 8443, true)?;
-        p.mail_port = claim(&mut used, 1025, true)?;
-        p.mysql_port = Some(claim(&mut used, s.mysql_port, true)?);
-        p.postgres_port = Some(claim(&mut used, s.postgres_port, true)?);
+        p.port = ports.claim(8080, true)?;
+        p.https_port = ports.claim(8443, true)?;
+        p.mail_port = ports.claim(1025, true)?;
+        p.mysql_port = Some(ports.claim(s.mysql_port, true)?);
+        p.postgres_port = Some(ports.claim(s.postgres_port, true)?);
         Ok(())
     }
 

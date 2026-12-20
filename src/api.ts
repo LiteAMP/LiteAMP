@@ -181,6 +181,7 @@ export type Snapshot = {
   alternative: number | null
   mailRunning: boolean
   mailCount: number
+  latestMailId: string | null
   httpsIssue: string | null
   webSetup: string | null
   platform: string

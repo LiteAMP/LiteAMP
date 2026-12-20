@@ -29,6 +29,8 @@ pub use manager::templates::{
 #[cfg(test)]
 mod manager_tests;
 pub mod packages;
+#[cfg(test)]
+mod performance_tests;
 #[cfg(windows)]
 mod releases;
 #[cfg(test)]

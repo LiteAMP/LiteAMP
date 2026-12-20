@@ -86,6 +86,8 @@ pub struct Snapshot {
     pub mail_running: bool,
     #[serde(rename = "mailCount")]
     pub mail_count: usize,
+    #[serde(rename = "latestMailId")]
+    pub latest_mail_id: Option<String>,
     pub platform: &'static str,
     pub tray: bool,
 }
@@ -287,8 +289,21 @@ impl Manager {
         Ok(self.mail_list())
     }
 
+    // Only the monitor consumes mail notifications. A snapshot read by
+    // another window must not suppress an update to an open inbox.
+    pub fn poll_services(&mut self) -> bool {
+        let mut changed = self.reconcile();
+        for (id, inbox) in &self.inboxes {
+            if let Some(stack) = self.stacks.get_mut(id) {
+                if stack.smtp.is_some() && inbox.update_latest(&mut stack.latest_mail) {
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
     pub fn reconcile(&mut self) -> bool {
-        let mut changed = false;
         let mut events = Vec::new();
         for (id, stack) in &mut self.stacks {
             if stack.web.as_mut().is_some_and(|s| !s.is_running()) {
@@ -310,24 +325,18 @@ impl Manager {
                     "SMTP capture stopped unexpectedly. The web server was stopped too.",
                 ));
             }
-            if stack.smtp.is_some() {
-                let latest = self
-                    .inboxes
-                    .iter()
-                    .find(|(key, _)| key == id)
-                    .and_then(|(_, inbox)| inbox.latest_id());
-                if stack.latest_mail != latest {
-                    stack.latest_mail = latest;
-                    changed = true;
-                }
-            }
-            let mysql_name = self.cfg.project(id).map_or("MySQL", Project::mysql_name);
-            for (source, db) in [
-                (mysql_name, &mut stack.mysql),
-                ("PostgreSQL", &mut stack.pg),
+            for (service, db) in [
+                (ServiceId::Mysql, &mut stack.mysql),
+                (ServiceId::Postgresql, &mut stack.pg),
             ] {
                 if db.as_mut().is_some_and(|s| !s.is_running()) {
                     *db = None;
+                    let source = match service {
+                        ServiceId::Mysql => {
+                            self.cfg.project(id).map_or("MySQL", Project::mysql_name)
+                        }
+                        _ => service.name(),
+                    };
                     events.push((id.clone(), source, "Database process exited unexpectedly."));
                 }
             }
@@ -338,9 +347,9 @@ impl Manager {
             for (id, source, message) in events {
                 self.record_for(&id, source, message);
             }
-            changed = true;
+            return true;
         }
-        changed
+        false
     }
 
     pub fn snapshot(&mut self) -> Snapshot {
@@ -349,18 +358,33 @@ impl Manager {
         let active = self.targets(&p.id);
         let s = &p.settings(&self.cfg.settings);
         let mut php_versions = self.php_versions();
-        for (id, stack) in &self.stacks {
-            if let (Some(web), Ok(project)) = (&stack.web, self.cfg.project(id)) {
-                let effective = project.settings(&self.cfg.settings);
+        let mut running_projects = Vec::with_capacity(self.stacks.len());
+        for project in &self.cfg.projects {
+            let Some(stack) = self.stacks.get(&project.id) else {
+                continue;
+            };
+            if let Some(web) = &stack.web {
+                let (php, fpm) = match &project.php_runtime {
+                    Some(pin) => (&pin.php, &pin.fpm),
+                    None => (&self.cfg.settings.php, &self.cfg.settings.fpm),
+                };
                 if let Some(item) = php_versions
                     .iter_mut()
-                    .find(|item| item.php == effective.php && item.fpm == effective.fpm)
+                    .find(|item| &item.php == php && &item.fpm == fpm)
                 {
                     item.version.clone_from(&web.php_version);
                 }
             }
+            let t = stack.targets();
+            running_projects.push(RunningProject {
+                id: project.id.clone(),
+                web: t.web,
+                mysql: t.mysql,
+                postgresql: t.pg,
+            });
         }
-        let conflict = !active.web && !self.router.available(p.port, &p.host);
+        let mut ports = crate::config::PortProbe::default();
+        let conflict = !active.web && !self.router.available_with(p.port, &p.host, &mut ports);
         let services = ServiceId::ALL
             .into_iter()
             .map(|id| {
@@ -371,20 +395,22 @@ impl Manager {
                     ServiceId::Postgresql => (active.pg, Some(s.postgres_port)),
                 };
                 let path = id.path(s);
+                let installed = Path::new(path).is_file();
+                let missing_fpm = id == ServiceId::Php && cfg!(unix) && !Path::new(&s.fpm).is_file();
                 let issue = if id == ServiceId::Php && p.php_runtime.as_ref().is_some_and(|runtime| runtime.validate().is_err()) {
                     Some("This project's PHP build is unavailable. Choose another in Project settings.".into())
-                } else if !Path::new(path).is_file() {
+                } else if !installed {
                     Some(format!(
                         "Set up {} in Settings before starting this service.",
                         if id == ServiceId::Mysql { p.mysql_name() } else { id.name() }
                     ))
-                } else if id == ServiceId::Php && cfg!(unix) && !Path::new(&s.fpm).is_file() {
+                } else if missing_fpm {
                     Some("Select the PHP-FPM executable in Settings.".into())
                 } else if id == ServiceId::Apache && !Path::new(&p.root).is_dir() {
                     Some("The document root is missing. Edit the project to locate it.".into())
-                } else if id == ServiceId::Apache && !running && p.mail && !free(p.mail_port) {
+                } else if id == ServiceId::Apache && !running && p.mail && !ports.free(p.mail_port) {
                     Some(format!("SMTP port {} is busy. Choose a different mail port in Project settings.",p.mail_port))
-                } else if !running && matches!(id, ServiceId::Mysql | ServiceId::Postgresql) && port.is_some_and(|n| !free(n)) {
+                } else if !running && matches!(id, ServiceId::Mysql | ServiceId::Postgresql) && port.is_some_and(|n| !ports.free(n)) {
                     Some(format!(
                         "Port {} is busy or reserved. Retry after the other service stops, or edit this project's database port.",
                         port.unwrap()
@@ -397,8 +423,6 @@ impl Manager {
                 } else {
                     None
                 };
-                let missing = !Path::new(path).is_file()
-                    || (id == ServiceId::Php && cfg!(unix) && !Path::new(&s.fpm).is_file());
                 Service {
                     id,
                     version: if id == ServiceId::Php {
@@ -410,10 +434,11 @@ impl Manager {
                     running,
                     port,
                     issue,
-                    missing,
+                    missing: !installed || missing_fpm,
                 }
             })
             .collect();
+        let (mail_count, latest_mail_id) = self.inbox().map(Inbox::status).unwrap_or_default();
         Snapshot {
             mysql_initialized: self.work().join("mysql/data").exists(),
             discovery_root: self.cfg.discovery_root.clone(),
@@ -421,35 +446,26 @@ impl Manager {
             selected: p.id.clone(),
             settings: self.cfg.settings.clone(),
             php_versions,
-            running_projects: self
-                .cfg
-                .projects
-                .iter()
-                .filter_map(|p| {
-                    let stack = self.stacks.get(&p.id)?;
-                    let t = stack.targets();
-                    Some(RunningProject {
-                        id: p.id.clone(),
-                        web: t.web,
-                        mysql: t.mysql,
-                        postgresql: t.pg,
-                    })
-                })
-                .collect(),
+            running_projects,
             launch: self.cfg.launch,
             launch_error: self.launch_error.clone(),
             web_setup: self.web_setup(),
-            https_issue: if p.https && !active.web && !self.router.available(p.https_port, &p.host)
+            https_issue: if p.https
+                && !active.web
+                && !self
+                    .router
+                    .available_with(p.https_port, &p.host, &mut ports)
             {
                 Some(format!("HTTPS port {} is busy or restricted. Free the port or edit this project to choose another.",p.https_port))
             } else {
                 None
             },
             mail_running: self.stacks.get(&p.id).is_some_and(|s| s.smtp.is_some()),
-            mail_count: self.inbox().map(Inbox::len).unwrap_or(0),
+            mail_count,
+            latest_mail_id,
             services,
             alternative: if conflict {
-                self.cfg.alternative()
+                self.cfg.alternative(&mut ports)
             } else {
                 None
             },

@@ -24,7 +24,7 @@ fn project(manager: &Manager) -> Project {
         id: String::new(),
         name: "  Test site  ".into(),
         root: root.to_str().unwrap().to_owned(),
-        port: manager.cfg.alternative().unwrap(),
+        port: manager.cfg.alternative(&mut Default::default()).unwrap(),
         host: "".into(),
         aliases: vec![],
         wildcard: false,
@@ -279,7 +279,7 @@ fn rejected_changes_leave_disk_and_selection_unchanged() {
         site.port = port;
         assert!(manager.save_project(site.clone()).is_err());
     }
-    site.port = manager.cfg.alternative().unwrap();
+    site.port = manager.cfg.alternative(&mut Default::default()).unwrap();
     for name in ["", "  ", "WELCOME", "bad\nname"] {
         site.name = name.into();
         assert!(manager.save_project(site.clone()).is_err());
@@ -451,6 +451,55 @@ fn port_changes_reject_invalid_settings_and_never_rewrite_imported_configs() {
 }
 
 #[test]
+fn port_checks_cover_all_stopped_services_and_refresh_after_release() {
+    let (_scratch, mut manager) = workspace();
+    let listeners: Vec<_> = (0..5)
+        .map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
+        .collect();
+    let ports: Vec<_> = listeners
+        .iter()
+        .map(|s| s.local_addr().unwrap().port())
+        .collect();
+    let placeholder = manager
+        .home
+        .join("projects.json")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let settings = &mut manager.cfg.settings;
+    settings.httpd = placeholder.clone();
+    settings.mysqld = placeholder.clone();
+    settings.postgres = placeholder;
+    settings.mysql_port = ports[3];
+    settings.postgres_port = ports[4];
+    let site = &mut manager.cfg.projects[0];
+    site.port = ports[0];
+    site.https = true;
+    site.https_port = ports[1];
+    site.mail = true;
+    site.mail_port = ports[2];
+    let busy = manager.snapshot();
+    assert!(!ports.contains(&busy.alternative.unwrap()));
+    assert!(busy.https_issue.unwrap().contains(&ports[1].to_string()));
+    for (id, port) in [
+        (ServiceId::Apache, ports[2]),
+        (ServiceId::Mysql, ports[3]),
+        (ServiceId::Postgresql, ports[4]),
+    ] {
+        let service = busy.services.iter().find(|s| s.id == id).unwrap();
+        assert!(service.issue.as_ref().unwrap().contains(&port.to_string()));
+    }
+    drop(listeners);
+    let free = manager.snapshot();
+    assert!(free.alternative.is_none() && free.https_issue.is_none());
+    assert!(free
+        .services
+        .iter()
+        .filter(|s| s.id != ServiceId::Php)
+        .all(|s| s.issue.is_none()));
+}
+
+#[test]
 fn occupied_web_port_offers_an_unassigned_alternative() {
     let (_scratch, mut manager) = workspace();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -564,6 +613,40 @@ fn old_projects_load_without_changing_urls_or_enabling_services() {
     assert!(!manager.snapshot().mail_running);
     assert!(!manager.home.join("certs").exists());
 }
+#[test]
+fn wildcard_index_only_matches_one_label_under_the_primary_host() {
+    let (_scratch, manager) = workspace();
+    let mut cfg = manager.cfg.clone();
+    let mut primary = cfg.current().clone();
+    primary.wildcard = true;
+    primary.aliases = vec!["alias.localhost".into()];
+    let mut second = primary.clone();
+    second.id = uuid::Uuid::new_v4().simple().to_string();
+    second.name = "Other".into();
+    second.wildcard = false;
+    for (name, valid) in [
+        ("alias.localhost", false),
+        ("welcome.localhost", false),
+        ("blog.welcome.localhost", false),
+        ("nested.blog.welcome.localhost", true),
+        ("blog.alias.localhost", true),
+        ("welcome.test", true),
+    ] {
+        for as_alias in [false, true] {
+            if as_alias && name.ends_with(".test") {
+                continue;
+            }
+            second.host = if as_alias { "other.localhost" } else { name }.into();
+            second.aliases = if as_alias { vec![name.into()] } else { vec![] };
+            cfg.projects = vec![primary.clone(), second.clone()];
+            for _ in 0..2 {
+                assert_eq!(cfg.validate().is_ok(), valid, "{name} as alias={as_alias}");
+                cfg.projects.reverse();
+            }
+        }
+    }
+}
+
 #[test]
 fn virtual_hosts_round_trip_and_reject_ambiguous_routes_in_either_order() {
     let (_tmp, mut manager) = workspace();

@@ -1,11 +1,10 @@
 <script lang="ts">
   import type { Project, Snapshot } from './api'
   import {
-    activeServices,
+    indexRunningProjects,
     phpLabel,
     portConflict,
     projectStatus,
-    runningPorts,
     serviceName,
     siteUrl,
     type Progress,
@@ -45,13 +44,13 @@
   } = $props()
 
   const disabled = $derived(!!pending)
-  const owners = $derived(runningPorts(snapshot))
+  const { byId, owners } = $derived(indexRunningProjects(snapshot))
   const count = $derived(snapshot.runningProjects.length)
   let onlyRunning = $state(false)
   let discovered = $state(0)
   let scanError = $state(false)
   const projects = $derived(
-    onlyRunning ? snapshot.projects.filter((p) => activeServices(p, snapshot)) : snapshot.projects,
+    onlyRunning ? snapshot.projects.filter((p) => byId.has(p.id)) : snapshot.projects,
   )
 </script>
 
@@ -88,10 +87,11 @@
 />
 <section class="panel projects" aria-label="Local projects">
   {#each projects as p (p.id)}
-    {@const active = activeServices(p, snapshot)}
+    {@const active = byId.get(p.id) ?? null}
     {@const url = siteUrl(p)}
-    {@const conflict = portConflict(p, snapshot, owners)}
-    {@const status = projectStatus(p, snapshot, pending)}
+    {@const php = phpLabel(p, snapshot)}
+    {@const conflict = !active && portConflict(p, snapshot, owners)}
+    {@const status = projectStatus(p, snapshot, pending, active)}
     <div class="project">
       <Avatar project={p} />
       <div class="grow">
@@ -113,10 +113,10 @@
             class="php"
             onclick={() => editPhp(p)}
             title={p.phpRuntime?.php || 'Workspace default'}
-            aria-label="Change {phpLabel(p, snapshot)} for {p.name}"
+            aria-label="Change {php} for {p.name}"
             {disabled}
           >
-            {phpLabel(p, snapshot)}
+            {php}
             <Icon name="pencil" size="sm" />
           </button>
           {#if p.mysql}<span>{serviceName('mysql', p)}</span>{/if}
@@ -129,7 +129,7 @@
         {/if}
       </div>
       <div class="state" aria-live="polite">
-        {#if conflict && !active && status.tone !== 'busy'}
+        {#if conflict && status.tone !== 'busy'}
           <Badge label="Check ports" tone="warn" />
         {:else}
           <Badge {...status} />
@@ -153,7 +153,7 @@
           onclick={() => edit(p)} {disabled}>
           <Icon name="settings-2" size="sm" />
         </button>
-        {#if conflict && !active}
+        {#if conflict}
           <button class="btn" title={conflict} aria-label="Edit ports for {p.name}"
             onclick={() => edit(p)} {disabled}>Edit ports</button>
         {:else}
@@ -194,6 +194,9 @@
     container-type: inline-size;
   }
   .project {
+    /* Skip layout and paint for distant rows, retaining their measured height. */
+    content-visibility: auto;
+    contain-intrinsic-block-size: auto 4.8rem;
     display: grid;
     grid-template-columns: auto minmax(0, 1fr) auto auto;
     gap: 16px;
@@ -275,6 +278,7 @@
   }
   @container (max-width: 595px) {
     .project {
+      contain-intrinsic-block-size: auto 7.8rem;
       grid-template-columns: auto minmax(0, 1fr);
       padding: 15px;
       gap: 12px;
@@ -292,6 +296,7 @@
   }
   @container (max-width: 380px) {
     .project {
+      contain-intrinsic-block-size: auto 10.2rem;
       grid-template-columns: minmax(0, 1fr);
     }
     .project :global(.avatar) {

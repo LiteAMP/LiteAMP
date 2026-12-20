@@ -4,6 +4,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::{HashMap, HashSet},
     env, fs,
     io::Write,
     net::{Ipv4Addr, TcpListener},
@@ -120,7 +121,7 @@ impl Project {
         }
     }
 
-    fn exact_hosts(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn exact_hosts(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.host.as_str())
             .filter(|name| !name.is_empty())
             .chain(self.aliases.iter().map(String::as_str))
@@ -138,27 +139,10 @@ impl Project {
             && (self.aliases.iter().any(|alias| name == alias) || self.covers_subdomain(name))
     }
 
-    // The hosts file and browser cookies are shared across ports. Reserve
-    // names for stopped projects too, including one DNS label per wildcard.
-    pub(crate) fn check_hosts(&self, others: &[Project]) -> Result<(), String> {
+    pub(crate) fn validate_hosts(&self) -> Result<(), String> {
         crate::router::validate_hosts(self.hostname(), &self.aliases, self.wildcard)?;
         if !self.host.is_empty() && !valid_domain(&self.host) {
             return Err("Use a local domain such as shop.localhost or shop.test.".into());
-        }
-        for other in others {
-            if let Some(name) = self
-                .exact_hosts()
-                .find(|name| {
-                    other.exact_hosts().any(|other_name| other_name == *name)
-                        || other.covers_subdomain(name)
-                })
-                .or_else(|| other.exact_hosts().find(|name| self.covers_subdomain(name)))
-            {
-                return Err(format!(
-                    "{name} overlaps a domain used by {}. Choose a unique local domain.",
-                    other.name
-                ));
-            }
         }
         Ok(())
     }
@@ -198,6 +182,48 @@ impl Project {
             format!(":{port}")
         };
         format!("{scheme}://{}{suffix}/", self.hostname())
+    }
+}
+
+// Hostnames are shared across ports, even for stopped sites. Index both
+// directions so a wildcard can be registered before or after an exact name.
+#[derive(Default)]
+struct HostIndex<'a> {
+    exact: HashMap<&'a str, &'a Project>,
+    first_child: HashMap<&'a str, (&'a str, &'a Project)>,
+}
+
+impl<'a> HostIndex<'a> {
+    fn reserve(&mut self, project: &'a Project) -> Result<(), String> {
+        let conflict = |name: &str, owner: &Project| {
+            format!(
+                "{name} overlaps a domain used by {}. Choose a unique local domain.",
+                owner.name
+            )
+        };
+        if project.wildcard {
+            if let Some((name, owner)) = self.first_child.get(project.host.as_str()) {
+                return Err(conflict(name, owner));
+            }
+        }
+        for name in project.exact_hosts() {
+            if let Some(owner) = self.exact.insert(name, project) {
+                return Err(conflict(name, owner));
+            }
+            // Only a primary host can own a wildcard, and only its immediate
+            // children match. A top-level suffix can never be a project host.
+            if let Some((_, parent)) = name.split_once('.') {
+                if parent.contains('.') {
+                    if let Some(owner) = self.exact.get(parent) {
+                        if owner.wildcard && owner.host == parent {
+                            return Err(conflict(name, owner));
+                        }
+                    }
+                    self.first_child.entry(parent).or_insert((name, project));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -286,10 +312,33 @@ pub(crate) struct Config {
     pub archived: Vec<Project>,
 }
 
+// Scope the Windows listener list to one batch of suggestions or status checks.
+// Each candidate still requires an actual bind. Service starts check afresh.
+#[derive(Default)]
+pub(crate) struct PortProbe {
+    #[cfg(windows)]
+    listeners: Option<Vec<u16>>,
+}
+
+impl PortProbe {
+    pub(crate) fn free(&mut self, port: u16) -> bool {
+        if !matches!(port, 80 | 443 | 1024..) {
+            return false;
+        }
+        #[cfg(windows)]
+        if self
+            .listeners
+            .get_or_insert_with(crate::web::loopback_listeners)
+            .contains(&port)
+        {
+            return false;
+        }
+        TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
+    }
+}
+
 pub(crate) fn free(port: u16) -> bool {
-    (matches!(port, 80 | 443) || port >= 1024)
-        && !crate::web::loopback_occupied(port)
-        && TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
+    PortProbe::default().free(port)
 }
 
 fn portable_path(path: &Path) -> String {
@@ -346,8 +395,9 @@ impl Config {
         }
         let selected = Uuid::new_v4().simple().to_string();
         let settings = Settings::detect(home);
+        let mut ports = PortProbe::default();
         let port = (8080..=65535)
-            .find(|&p| p != settings.mysql_port && p != settings.postgres_port && free(p))
+            .find(|&p| p != settings.mysql_port && p != settings.postgres_port && ports.free(p))
             .ok_or("No web port is available.")?;
         let project = Project {
             php_runtime: None,
@@ -414,7 +464,7 @@ impl Config {
         if !self.projects.iter().any(|p| p.id == self.selected) {
             return Err("Keep at least one selected project.".into());
         }
-        let mut ids = std::collections::HashSet::new();
+        let mut ids = HashSet::with_capacity(self.projects.len() + self.archived.len());
         for p in self.projects.iter().chain(&self.archived) {
             if p.id.len() != 32
                 || !p.id.bytes().all(|b| b.is_ascii_hexdigit())
@@ -423,8 +473,9 @@ impl Config {
                 return Err("Invalid or duplicate project ID.".into());
             }
         }
-        let mut names = std::collections::HashSet::new();
-        for (index, p) in self.projects.iter().enumerate() {
+        let mut names = HashSet::with_capacity(self.projects.len());
+        let mut hosts = HostIndex::default();
+        for p in &self.projects {
             if p.name.trim().is_empty()
                 || p.name.chars().count() > 90
                 || p.name.chars().any(char::is_control)
@@ -434,7 +485,8 @@ impl Config {
             if !names.insert(p.name.to_lowercase()) {
                 return Err(format!("A project named {} already exists.", p.name));
             }
-            p.check_hosts(&self.projects[..index])?;
+            p.validate_hosts()?;
+            hosts.reserve(p)?;
             if p.port != 80 && p.port < 1024 {
                 return Err("Use port 80 or a port above 1023 for HTTP.".into());
             }
@@ -454,16 +506,15 @@ impl Config {
                     p.name
                 ));
             }
-            let mut ports = std::collections::HashSet::from([mysql, postgres]);
-            for port in [
-                Some(p.port),
-                p.https.then_some(p.https_port),
-                p.mail.then_some(p.mail_port),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                if !ports.insert(port) {
+            let ports = [
+                mysql,
+                postgres,
+                p.port,
+                if p.https { p.https_port } else { 0 },
+                if p.mail { p.mail_port } else { 0 },
+            ];
+            for (index, &port) in ports.iter().enumerate().skip(2) {
+                if port != 0 && ports[..index].contains(&port) {
                     return Err(format!("Port {port} is used twice. Choose separate ports for this project's services."));
                 }
             }
@@ -471,21 +522,20 @@ impl Config {
         Ok(())
     }
 
-    pub fn alternative(&self) -> Option<u16> {
-        let start = self.current().port;
+    pub fn alternative(&self, ports: &mut PortProbe) -> Option<u16> {
         let p = self.current();
-        let s = p.settings(&self.settings);
+        let start = p.port;
         let next = if start == 80 {
             8080
         } else {
             start.saturating_add(1)
         };
         (next..=65535).chain(1024..next).find(|&port| {
-            port != s.mysql_port
-                && port != s.postgres_port
+            port != p.mysql_port.unwrap_or(self.settings.mysql_port)
+                && port != p.postgres_port.unwrap_or(self.settings.postgres_port)
                 && !(p.mail && port == p.mail_port)
                 && !(p.https && port == p.https_port)
-                && free(port)
+                && ports.free(port)
         })
     }
 }

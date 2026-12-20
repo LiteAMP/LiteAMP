@@ -100,6 +100,15 @@ impl Router {
     }
 
     pub(crate) fn available(&self, port: u16, host: &str) -> bool {
+        self.available_with(port, host, &mut crate::config::PortProbe::default())
+    }
+
+    pub(crate) fn available_with(
+        &self,
+        port: u16,
+        host: &str,
+        ports: &mut crate::config::PortProbe,
+    ) -> bool {
         if let Some(listener) = self.listeners.get(&port).and_then(Weak::upgrade) {
             return Self::shared(port, host)
                 && listener
@@ -107,7 +116,7 @@ impl Router {
                     .lock()
                     .is_ok_and(|r| r.resolve(host).is_none());
         }
-        crate::config::free(port)
+        ports.free(port)
     }
 
     pub(crate) fn attach(

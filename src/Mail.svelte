@@ -9,6 +9,7 @@
   let {
     project,
     count,
+    latestId,
     running,
     disabled,
     edit,
@@ -18,6 +19,7 @@
   }: {
     project: Project
     count: number
+    latestId: string | null
     running: boolean
     disabled: boolean
     edit: (enable: boolean) => void
@@ -60,11 +62,11 @@
     source = false
   }
 
-  async function load(quiet = false) {
-    if (listing || deleting) return
-    const id = revision
+  async function load() {
+    if (deleting) return
+    const id = ++revision
     listing = true
-    if (!quiet) error = ''
+    error = ''
     try {
       const next = await mailList()
       if (id !== revision) return
@@ -73,20 +75,16 @@
     } catch (err) {
       if (id === revision) error = errorText(err)
     } finally {
-      listing = false
+      if (id === revision) listing = false
     }
   }
 
   $effect(() => {
-    // Count changes arrive from both the dashboard and tray. Poll as well
-    // because a full inbox can replace old messages without changing size.
-    if (count !== untrack(() => messages.length) || running) untrack(() => void load())
-    if (running) {
-      const timer = setInterval(() => {
-        if (!document.hidden && !disabled && !confirm) void load(true)
-      }, 4000)
-      return () => clearInterval(timer)
-    }
+    // The newest ID changes even when incoming mail replaces an older
+    // message at the storage limit. Read the list only when it changed.
+    if (deleting) return
+    const current = untrack(() => messages)
+    if (count !== current.length || latestId !== (current[0]?.id ?? null)) untrack(() => void load())
   })
 
   async function openMessage(id: string) {
@@ -112,6 +110,7 @@
     if (!clear && !selected) return
     const id = clear ? undefined : selected?.id
     deleting = true
+    listing = false
     error = ''
     revision++
     try {

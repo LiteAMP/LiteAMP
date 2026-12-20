@@ -3,6 +3,7 @@ import test from 'node:test'
 import {
   busyDatabase,
   domainIssue,
+  indexRunningProjects,
   invalidAddress,
   managedDatabaseConfig,
   missingRuntimes,
@@ -303,6 +304,31 @@ test('web configuration edits require stopping only when effective routing chang
     assert.equal(routingChanged(site, { ...site, ...edit }), true)
     assert.equal(routingChanged({ ...site, ...edit }, site), true)
   }
+})
+
+test('the project list indexes web and database-only sites once per snapshot', () => {
+  const snapshot = workspace()
+  const first = add(snapshot, 'alpha')
+  const second = add(snapshot, 'beta')
+  const stopped = add(snapshot, 'gamma')
+  stopped.mysqlPort = second.mysqlPort
+  snapshot.runningProjects = [{ id: second.id, mysql: true }, { id: first.id, web: true, postgresql: true }]
+  const { byId, owners } = indexRunningProjects(snapshot)
+  assert.deepEqual(snapshot.projects.filter((p) => byId.has(p.id)), [first, second])
+  assert.equal(owners.get(first.httpsPort), first)
+  assert.equal(owners.get(first.mailPort), first)
+  assert.equal(owners.get(snapshot.settings.postgresPort), first)
+  assert.equal(owners.get(second.port), undefined)
+  assert.equal(owners.get(second.mysqlPort), second)
+  assert.match(portConflict(stopped, snapshot, owners), /beta.*MySQL/)
+  const pending = { title: 'Stopping', allProjects: true, services: [] }
+  for (const p of snapshot.projects) {
+    assert.deepEqual(projectStatus(p, snapshot, pending, byId.get(p.id) ?? null), projectStatus(p, snapshot, pending))
+  }
+  assert.equal(indexRunningProjects(snapshot, second.id).owners.has(second.mysqlPort), false)
+  const next = indexRunningProjects({ ...snapshot, runningProjects: [] })
+  assert.equal(next.byId.size, 0)
+  assert.equal(portConflict(stopped, snapshot, next.owners), '')
 })
 
 test('each row keeps its own state and busy indicators while switching', () => {

@@ -1,6 +1,6 @@
 //! Opt-in discovery reads directory metadata only. Never start services,
 //! execute code, provision databases or modify a site's source files here.
-use crate::{config::free, Manager, Project};
+use crate::{config::PortProbe, Manager, Project};
 use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
@@ -172,15 +172,38 @@ fn site(folder: &Path) -> Option<(PathBuf, &'static str)> {
     None
 }
 
-pub(crate) fn claim(used: &mut HashSet<u16>, start: u16, web: bool) -> Result<u16, String> {
-    // Avoid repeated OS probes of the same busy ports. HTTPS, mail and
-    // databases are disabled on import, so only check HTTP against live ports.
-    (start..=u16::MAX)
-        .chain(1024..start)
-        .filter(|port| used.insert(*port))
-        .take(256)
-        .find(|&port| !web || free(port))
-        .ok_or_else(|| "No free project port found. Try a smaller sites folder.".into())
+#[derive(Default)]
+pub(crate) struct ProjectPorts {
+    used: HashSet<u16>,
+    probe: PortProbe,
+}
+
+impl ProjectPorts {
+    pub(crate) fn reserve(&mut self, project: &Project, mysql: u16, postgres: u16) {
+        self.used.extend([
+            project.port,
+            project.https_port,
+            project.mail_port,
+            project.mysql_port.unwrap_or(mysql),
+            project.postgres_port.unwrap_or(postgres),
+        ]);
+    }
+
+    pub(crate) fn claim(&mut self, start: u16, check_live: bool) -> Result<u16, String> {
+        (start..=u16::MAX)
+            .chain(1024..start)
+            .filter(|port| self.used.insert(*port))
+            .take(256)
+            .find(|&port| !check_live || self.probe.free(port))
+            .ok_or_else(|| "No free project port found. Try a smaller sites folder.".into())
+    }
+}
+
+#[derive(Default)]
+struct Reservations {
+    ports: ProjectPorts,
+    names: HashSet<String>,
+    hosts: HashSet<String>,
 }
 
 fn label(name: &str) -> String {
@@ -202,20 +225,22 @@ impl DiscoveryScan {
         &self,
         name: &str,
         root: &Path,
-        ports: &mut HashSet<u16>,
+        reserved: &mut Reservations,
     ) -> Result<Project, String> {
-        let mysql = claim(ports, self.mysql, false)?;
-        let postgres = claim(ports, self.postgres, false)?;
+        // Only HTTP is enabled on import.
+        let ports = &mut reserved.ports;
+        let mysql = ports.claim(self.mysql, false)?;
+        let postgres = ports.claim(self.postgres, false)?;
         let mut project = Project {
             id: String::new(),
             name: String::new(),
             host: String::new(),
             root: root.to_string_lossy().into_owned(),
-            port: claim(ports, 8080, true)?,
+            port: ports.claim(8080, true)?,
             https: false,
-            https_port: claim(ports, 8443, false)?,
+            https_port: ports.claim(8443, false)?,
             mail: false,
-            mail_port: claim(ports, 1025, false)?,
+            mail_port: ports.claim(1025, false)?,
             mysql: false,
             mariadb: false,
             postgresql: false,
@@ -230,10 +255,9 @@ impl DiscoveryScan {
             rewrite: Default::default(),
         };
         let base = label(name);
-        // Each project can reserve one title, one primary name and its
-        // aliases. The proposals have a single label before ".localhost".
-        let reserved: usize = self.projects.iter().map(|p| 2 + p.aliases.len()).sum();
-        for number in 1..=reserved + 1 {
+        // Proposals have exactly one label before ".localhost", so only
+        // exact hostnames and aliases can conflict with a proposed domain.
+        for number in 1..=reserved.names.len() + reserved.hosts.len() + 1 {
             let suffix = if number == 1 {
                 String::new()
             } else {
@@ -244,12 +268,10 @@ impl DiscoveryScan {
             let slug = &base[..base.len().min(63 - suffix.len())];
             project.host = format!("{}{suffix}.localhost", slug.trim_end_matches('-'));
             let folded = project.name.to_lowercase();
-            if !self
-                .projects
-                .iter()
-                .any(|p| p.name.to_lowercase() == folded)
-                && project.check_hosts(&self.projects).is_ok()
-            {
+            if !reserved.names.contains(&folded) && !reserved.hosts.contains(&project.host) {
+                project.validate_hosts()?;
+                reserved.names.insert(folded);
+                reserved.hosts.insert(project.host.clone());
                 return Ok(project);
             }
         }
@@ -292,16 +314,14 @@ impl DiscoveryScan {
             }
         }
         children.sort();
-        let mut used = HashSet::new();
+        let mut reserved = Reservations::default();
         let mut known = HashSet::new();
         for project in &self.projects {
-            used.extend([
-                project.port,
-                project.https_port,
-                project.mail_port,
-                project.mysql_port.unwrap_or(self.mysql),
-                project.postgres_port.unwrap_or(self.postgres),
-            ]);
+            reserved.ports.reserve(project, self.mysql, self.postgres);
+            reserved.names.insert(project.name.to_lowercase());
+            reserved
+                .hosts
+                .extend(project.exact_hosts().map(str::to_owned));
             if let Ok(path) = fs::canonicalize(&project.root) {
                 known.insert(path);
             }
@@ -330,8 +350,7 @@ impl DiscoveryScan {
             // prefix), using only paths that were inspected above.
             let path =
                 Path::new(&result.root).join(root.strip_prefix(&folder).map_err(|_| CHANGED)?);
-            let project = self.propose(name.trim(), &path, &mut used)?;
-            self.projects.push(project.clone());
+            let project = self.propose(name.trim(), &path, &mut reserved)?;
             result.candidates.push(DiscoveredProject { project, kind });
         }
         Ok(result)

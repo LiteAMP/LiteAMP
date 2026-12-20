@@ -15,7 +15,7 @@ use liteamp_engine::{
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
-        Mutex, OnceLock,
+        Condvar, Mutex, OnceLock,
     },
     time::Duration,
 };
@@ -29,6 +29,7 @@ type Result<T> = std::result::Result<T, String>;
 #[derive(Default)]
 struct Engine {
     ready: OnceLock<Result<Mutex<Workspace>>>,
+    service_started: Condvar,
     quitting: AtomicBool,
     // The main event loop must handle Close even while startup or a service
     // operation owns the workspace. Only publish successfully saved changes.
@@ -70,8 +71,38 @@ fn with_workspace<T>(app: &AppHandle, f: impl FnOnce(&mut Workspace) -> Result<T
     if state.quitting.load(Ordering::Acquire) {
         return Err("LiteAMP is shutting down.".into());
     }
-    f(&mut engine)
+    let was_running = engine.running();
+    let result = f(&mut engine);
+    // A partially successful start can leave a live service even on error.
+    if !was_running && engine.running() {
+        state.service_started.notify_one();
+    }
+    result
 }
+
+fn monitor_services(handle: AppHandle) {
+    let state = handle.state::<Engine>();
+    let Ok(engine) = state.ready.wait() else {
+        return;
+    };
+    // The predicate and the transition to running share the same mutex.
+    // Sleep indefinitely with no services, including when launched in the tray.
+    while let Ok(workspace) = engine.lock() {
+        let Ok(mut active) = state
+            .service_started
+            .wait_while(workspace, |w| !w.running())
+        else {
+            return;
+        };
+        let changed = active.poll_services();
+        drop(active);
+        if changed {
+            let _ = handle.emit("liteamp", "changed");
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
 async fn change(
     app: AppHandle,
     task: impl FnOnce(&mut Workspace) -> Result<()> + Send + 'static,
@@ -677,19 +708,7 @@ fn main() {
             app.manage(composer::Jobs::default());
             startup::open_workspace(app.handle(), workspace)?;
             let handle = app.handle().clone();
-            std::thread::spawn(move || loop {
-                std::thread::sleep(Duration::from_secs(2));
-                let state = handle.state::<Engine>();
-                let Some(Ok(engine)) = state.ready.get() else {
-                    continue;
-                };
-                let changed = engine
-                    .try_lock()
-                    .is_ok_and(|mut w| w.running() && w.reconcile());
-                if changed {
-                    let _ = handle.emit("liteamp", "changed");
-                }
-            });
+            std::thread::spawn(move || monitor_services(handle));
             Ok(())
         })
         .on_window_event(|window, event| match event {

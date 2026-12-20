@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick, untrack, type Snippet } from 'svelte'
+  import { tick, untrack } from 'svelte'
   import {
     chooseBinary,
     runtimeDefaults,
@@ -15,6 +15,7 @@
   import { errorText, projectRuntimeSummary, serviceName, settingsNames, type Theme } from './workspace'
   import Avatar from './Avatar.svelte'
   import Icon from './Icon.svelte'
+  import LocalWeb from './LocalWeb.svelte'
   import RuntimeUpdates from './RuntimeUpdates.svelte'
   import ServiceOptions, { serviceChanged, serviceIssue, resetOptions } from './ServiceOptions.svelte'
 
@@ -37,7 +38,9 @@
     stop,
     section = $bindable(),
     hasEdits = $bindable(false),
-    localWeb,
+    reviewWeb,
+    refresh,
+    notify,
     theme,
     setTheme,
     managePins,
@@ -62,7 +65,9 @@
     stop: () => void
     section: SettingsSection
     hasEdits?: boolean
-    localWeb: Snippet
+    reviewWeb: boolean
+    refresh: () => Promise<void>
+    notify: (message: string) => void
     theme: Theme
     setTheme: (value: Theme) => void
     managePins: () => void
@@ -550,7 +555,17 @@
         </div>
       </details>
     {:else if section === 'web'}
-      {@render localWeb()}
+      {#key JSON.stringify([project.id, project.host, project.https, reviewWeb])}
+        <LocalWeb
+          {project}
+          {disabled}
+          setup={snapshot.webSetup}
+          review={reviewWeb}
+          edit={() => editServices()}
+          {refresh}
+          {notify}
+        />
+      {/key}
     {:else if !showBuild}
       {@const id = section}
       {#if running}

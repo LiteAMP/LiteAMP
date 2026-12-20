@@ -27,6 +27,16 @@ npm run desktop
 
 The Svelte interface lives in `src/`, the desktop and tray integration in `src-tauri/`, and service management in `crates/engine/`. For changes that affect a running site, follow the [runtime setup guide](docs/user-guide.md#run-your-first-site).
 
+## Measure workspace performance
+
+For changes to startup, project validation or discovery, compare the same optimized build profile on the same machine before and after your change.
+
+```sh
+cargo test --release -p liteamp-engine --locked workspace_performance -- --ignored --nocapture
+```
+
+The test uses a temporary workspace with 1, 100 and 500 saved projects. It reports the median of 15 warm measurements in microseconds for opening the workspace, validating it, reading dashboard status and scanning 32 candidate folders. It starts no services. The timings exclude webview startup and rendering. Check the initial JavaScript and CSS sizes separately with `npm run build`.
+
 ## Open a pull request
 
 Keep the change focused. Explain what users will notice, link any related issue, and describe how you tested it. For a bug fix, add a regression test where practical. For a visible change, a cropped screenshot helps reviewers.

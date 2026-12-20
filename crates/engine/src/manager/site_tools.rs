@@ -3,13 +3,12 @@ use super::{templates::reserve, Manager, ServiceId, Targets};
 use crate::{
     config::{private_dir, write_atomic},
     db::Engine,
-    discovery::claim,
+    discovery::ProjectPorts,
     vault, Project,
 };
 use files::Fingerprint;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
     fs,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
