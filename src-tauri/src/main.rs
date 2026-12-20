@@ -650,6 +650,8 @@ fn request_quit(app: AppHandle) {
 }
 
 fn main() {
+    #[cfg(feature = "native-test")]
+    native_test::start();
     // A helper invocation never starts Tauri, loads a project, or runs any
     // application-configured binary with administrator permissions.
     let mut args = std::env::args().skip(1);
@@ -695,7 +697,7 @@ fn main() {
             #[cfg(not(feature = "native-test"))]
             let home = app.path().app_local_data_dir()?;
             #[cfg(feature = "native-test")]
-            let home = native_test::directory().join("workspace");
+            let home = native_test::start_workspace();
             let mut workspace = match Workspace::open(home) {
                 Ok(w) => w,
                 Err(e) => {
@@ -709,6 +711,8 @@ fn main() {
                     return Ok(());
                 }
             };
+            #[cfg(feature = "native-test")]
+            native_test::workspace_opened();
             workspace.tray = tray::setup(app.handle()).is_ok();
             let engine = Engine::default();
             engine.sync_window_behavior(workspace.launch_preferences(), workspace.tray);
@@ -829,6 +833,8 @@ fn main() {
         ])
         .build(context)
         .expect("Could not build LiteAMP");
+    #[cfg(feature = "native-test")]
+    native_test::app_built();
     app.run(|app, event| {
         #[cfg(target_os = "macos")]
         if matches!(

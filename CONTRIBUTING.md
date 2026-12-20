@@ -50,6 +50,8 @@ npm run native:test
 
 The optimized test binary lives under `target/native-test`. It opens a temporary Welcome workspace with services off and a separate app identifier. It measures the first launch and three repeats in that workspace. Startup runs from launching the executable until the WebView lays out the enabled Welcome button and reaches the next animation frame. The harness checks for readiness every 10 ms. The machine stays running and OS caches remain intact.
 
+The second table times startup from entry into Rust `main`. It records when the Tauri builder returns, when setup begins after window creation, when the workspace opens, when the main page finishes loading and when the dashboard signals readiness. These checkpoints share one clock and can overlap. A gap between the overall startup time and the last checkpoint includes process creation and the delay in detecting readiness.
+
 After three seconds idle, the harness records the main process and the sum for its observed process tree. It then opens Projects and Settings, returns to Overview and checks for a clean quit. Linux CI uses Xvfb and software rendering. To reproduce it on a headless Linux machine with Xvfb, xauth and D-Bus installed, replace the second command with
 
 ```sh

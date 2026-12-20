@@ -11,7 +11,7 @@
     "desktop": "tauri dev",
     "desktop:build": "tauri build --no-bundle",
     "native:build": "npm run build && cargo build --locked --profile native-test -p liteamp --features custom-protocol,native-test",
-    "native:test": "node scripts/native-test.mjs",
+    "native:test": "node --test scripts/native-memory.live.mjs && node scripts/native-test.mjs",
     "release": "node scripts/release.mjs",
     "release:version": "node scripts/version.mjs set",
     "release:check": "node scripts/version.mjs check && node --test scripts/*.test.mjs",

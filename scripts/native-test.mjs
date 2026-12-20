@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync, appendFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, appendFileSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { tmpdir, release } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -55,7 +55,11 @@ async function launch(directory) {
       throw new Error('Timed out testing Projects, Settings and Overview')
     }
     if (exit !== 0) throw new Error('App failed to quit cleanly (' + (exit ?? 'timeout') + ')')
-    return { startupMs, ...memory }
+    const timings = JSON.parse(readFileSync(marker('timing'), 'utf8'))
+    for (const key of ['appBuiltMs', 'setupMs', 'workspaceOpenMs', 'pageLoadedMs', 'renderedMs']) {
+      if (!Number.isSafeInteger(timings[key]) || timings[key] < 0) throw new Error('Missing checkpoint ' + key)
+    }
+    return { startupMs, ...memory, ...timings }
   } finally {
     if (exit === undefined) {
       child.kill('SIGKILL')
@@ -88,6 +92,15 @@ function summary() {
   }
   lines.push('', 'Measured from process launch to the rendered Welcome dashboard. Services off. Memory sampled after 3 s idle.',
     'RSS (Windows working set) includes shared pages. The tree may double-count them and excludes OS-managed helpers.', '')
+  if (samples.length) {
+    lines.push('#### Startup checkpoints', '',
+      'Cumulative milliseconds from Rust main. Page loading and workspace setup can overlap. The dashboard time above also includes process creation and readiness detection.', '',
+      '| Launch | App built | Window created | Workspace open | Page loaded | Rendered |',
+      '| --- | ---: | ---: | ---: | ---: | ---: |')
+    samples.forEach((s, i) => lines.push('| ' + [i ? 'Repeat ' + i : 'First', s.appBuiltMs,
+      s.setupMs, s.workspaceOpenMs, s.pageLoadedMs, s.renderedMs].join(' | ') + ' |'))
+    lines.push('')
+  }
   return lines.join('\n')
 }
 
