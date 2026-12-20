@@ -2,6 +2,8 @@
 
 mod composer;
 mod data_tools;
+#[cfg(feature = "native-test")]
+mod native_test;
 mod startup;
 mod tray;
 mod updates;
@@ -652,6 +654,9 @@ fn main() {
     // application-configured binary with administrator permissions.
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
+        // Refuse to run a test against a normal desktop build or its workspace.
+        #[cfg(not(feature = "native-test"))]
+        Some("--liteamp-native-test") => std::process::exit(2),
         Some("--liteamp-host") => {
             let (Some(verb), Some(host), None) = (args.next(), args.next(), args.next()) else {
                 std::process::exit(2)
@@ -673,7 +678,11 @@ fn main() {
         }
         _ => {}
     }
-    let app = tauri::Builder::default()
+    let context = tauri::generate_context!();
+    let builder = tauri::Builder::default();
+    #[cfg(feature = "native-test")]
+    let (builder, context) = native_test::configure(builder, context);
+    let app = builder
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(updates::Session::default())
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
@@ -683,7 +692,10 @@ fn main() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_positioner::init())
         .setup(|app| {
+            #[cfg(not(feature = "native-test"))]
             let home = app.path().app_local_data_dir()?;
+            #[cfg(feature = "native-test")]
+            let home = native_test::directory().join("workspace");
             let mut workspace = match Workspace::open(home) {
                 Ok(w) => w,
                 Err(e) => {
@@ -740,6 +752,8 @@ fn main() {
             _ => {}
         })
         .invoke_handler(tauri::generate_handler![
+            #[cfg(feature = "native-test")]
+            native_test::native_stage,
             snapshot,
             updates::check_app_update,
             updates::install_app_update,
@@ -813,7 +827,7 @@ fn main() {
             open_tray,
             quit
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("Could not build LiteAMP");
     app.run(|app, event| {
         #[cfg(target_os = "macos")]

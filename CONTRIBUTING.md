@@ -37,6 +37,28 @@ cargo test --release -p liteamp-engine --locked workspace_performance -- --ignor
 
 The test uses a temporary workspace with 1, 100 and 500 saved projects. It reports the median of 15 warm measurements in microseconds for opening the workspace, validating it, reading dashboard status and scanning 32 candidate folders. It starts no services. The timings exclude webview startup and rendering. Check the initial JavaScript and CSS sizes separately with `npm run build`.
 
+## Test the native desktop
+
+The [Desktop workflow](https://github.com/LiteAMP/LiteAMP/actions/workflows/desktop.yml) runs on Windows, macOS and Ubuntu for branch pushes and pull requests. Use **Run workflow** to repeat the measurements once the workflow is on the default branch. Open the run summary for a table per platform or download the `native-metrics-*` JSON artifacts within 14 days. Release packaging uses the regular app without the test driver.
+
+To test locally with the desktop build prerequisites installed, run
+
+```sh
+npm run native:build
+npm run native:test
+```
+
+The optimized test binary lives under `target/native-test`. It opens a temporary Welcome workspace with services off and a separate app identifier. It measures the first launch and three repeats in that workspace. Startup runs from launching the executable until the WebView lays out the enabled Welcome button and reaches the next animation frame. The harness checks for readiness every 10 ms. The machine stays running and OS caches remain intact.
+
+After three seconds idle, the harness records the main process and the sum for its observed process tree. It then opens Projects and Settings, returns to Overview and checks for a clean quit. Linux CI uses Xvfb and software rendering. To reproduce it on a headless Linux machine with Xvfb, xauth and D-Bus installed, replace the second command with
+
+```sh
+GDK_BACKEND=x11 LIBGL_ALWAYS_SOFTWARE=1 WEBKIT_DISABLE_DMABUF_RENDERER=1 \
+  dbus-run-session -- xvfb-run -a -s "-screen 0 1440x1000x24" npm run native:test
+```
+
+Find the raw samples and repeat medians in `target/native-metrics/report.json`. Compare runs on the same OS and architecture. RSS (working set on Windows) counts resident pages. Summing processes can count shared pages more than once and miss helpers owned by the OS, such as WebKit services on macOS. A failed launch, missing measurement, navigation failure or unclean shutdown fails CI. Timings and memory remain informational because hosted runner load varies.
+
 ## Open a pull request
 
 Keep the change focused. Explain what users will notice, link any related issue, and describe how you tested it. For a bug fix, add a regression test where practical. For a visible change, a cropped screenshot helps reviewers.

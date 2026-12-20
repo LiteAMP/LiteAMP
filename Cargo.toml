@@ -9,3 +9,7 @@ debug = 0
 opt-level = "s"
 strip = true
 codegen-units = 8
+
+# Keep the instrumented executable separate from the one used for packaging.
+[profile.native-test]
+inherits = "release"

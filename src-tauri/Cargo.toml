@@ -8,6 +8,7 @@ repository = "https://github.com/LiteAMP/LiteAMP"
 
 [features]
 custom-protocol = ["tauri/custom-protocol"]
+native-test = []
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

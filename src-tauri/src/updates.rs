@@ -156,6 +156,9 @@ async fn discover(client: &Client) -> Result<Option<Offer>> {
 
 #[tauri::command]
 pub(super) async fn check_app_update() -> Result<Option<Offer>> {
+    if cfg!(feature = "native-test") {
+        return Ok(None);
+    }
     discover(&client()?).await
 }
 
