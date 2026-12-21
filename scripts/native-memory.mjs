@@ -62,12 +62,19 @@ export async function sampleMemory(pid) {
   const args = windows
     ? ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', windowsQuery]
     : ['-A', '-o', 'pid=', '-o', 'ppid=', '-o', 'rss=']
+  // A hosted Windows runner can spend over 10 s starting PowerShell and
+  // initializing CIM on the first sample. Stay inside the native probe's
+  // 30 s handshake, including the 3 s idle period before sampling.
+  const timeout = windows ? 20_000 : 10_000
   const { stdout } = await run(program, args, {
     windowsHide: true,
-    timeout: 10_000,
+    timeout,
     maxBuffer: 4 * 1024 * 1024,
     env: { ...process.env, LC_ALL: 'C' },
   }).catch(error => {
+    if (error.killed && error.signal === 'SIGTERM') {
+      throw new Error(`Memory sampling timed out on ${process.platform} after ${timeout / 1000} seconds`)
+    }
     throw new Error(`Memory sampling failed on ${process.platform} (${error.signal || error.code})`)
   })
   return summarizeMemory(pid, stdout, process.platform)
