@@ -120,7 +120,10 @@ function checkWorkspaceOpen(pid) {
         [IO.File]::Open($path,'Open','Read','None').Dispose()
         throw 'Workspace file is not in use'
       } catch [IO.IOException] {
-        if (($_.Exception.HResult -band 65535) -ne 32) { throw }
+        # A caught exception can still leave pwsh -Command with exit code 1.
+        # Only the expected Windows sharing violation proves the file is open.
+        if (($_.Exception.HResult -band 65535) -eq 32) { exit 0 }
+        throw
       }
     `)
   } else if (mac) {
