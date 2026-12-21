@@ -191,7 +191,9 @@
         <div class="between wrap">
           <div class="grow">
             <h3>App updates</h3>
-            <span class="meta">{info.version.includes('-beta.') ? 'Beta and stable releases' : 'Stable releases'}</span>
+            <span class="meta">{info.version.includes('-beta.')
+              ? 'Betas, release candidates and stable releases'
+              : info.version.includes('-rc.') ? 'Release candidates and stable releases' : 'Stable releases'}</span>
           </div>
           {#if !updating && !installed}
             <button class="btn" disabled={checking} onclick={() => check()}>

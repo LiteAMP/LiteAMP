@@ -51,14 +51,23 @@ function sign({ path, name }, version, key, publicId, run) {
   return signature
 }
 
-export function writeUpdaterManifest(info, output, { privateKey, publicKey, run = execFileSync } = {}) {
+export function writeUpdaterManifest(info, output, options) {
+  return writeManifest(info, output, updateAssets(info, output), options)
+}
+
+// The upgrade rehearsal never combines or uploads packages across runners.
+export function writeTestManifest(info, output, asset, privateKey) {
+  return writeManifest(info, output, [asset], { privateKey })
+}
+
+function writeManifest(info, output, assets, { privateKey, publicKey, run = execFileSync } = {}) {
   const key = privateKey?.replace(/\s/g, '')
   if (!key) throw new Error('Set LITEAMP_UPDATER_PRIVATE_KEY before creating a release draft.')
   const pub = publicKey ?? JSON.parse(readFileSync(config, 'utf8')).plugins.updater.pubkey
   const publicId = packet(pub.trim(), 42).id
   const platforms = {}
   const base = 'https://github.com/LiteAMP/LiteAMP/releases/download/' + info.tag + '/'
-  for (const asset of updateAssets(info, output)) {
+  for (const asset of assets) {
     const signature = sign(asset, info.version, key, publicId, run)
     platforms[asset.platform] = { signature, url: base + asset.name }
   }

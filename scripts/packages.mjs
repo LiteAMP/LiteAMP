@@ -29,7 +29,7 @@ function filename(info, suffix) {
 export function updateAssets(info, output) {
   return Object.entries(targets).map(([target, { platform, suffix, update }]) => {
     const name = filename(info, update ?? suffix)
-    return { platform, name, path: join(output, info.version, target, name) }
+    return { target, platform, name, path: join(output, info.version, target, name) }
   })
 }
 
@@ -40,10 +40,9 @@ function checksum(path, name) {
   return hash + '  ' + name + '\n'
 }
 
-// Debian sorts "1.0.0-beta.1" AFTER "1.0.0". The native package needs
-// "1.0.0~beta.1" so a stable upgrade is recognized as newer.
+// Debian's tilde keeps both prerelease channels below the stable package.
 function stageDebian(source, dest, info) {
-  const version = info.version.replace('-beta.', '~beta.')
+  const version = info.version.replace('-', '~')
   const field = (file, key) => execFileSync('dpkg-deb', ['-f', file, key], { encoding: 'utf8' }).trim()
   if (field(source, 'Architecture') !== 'amd64') throw new Error('Unexpected Debian architecture')
   const current = field(source, 'Version')

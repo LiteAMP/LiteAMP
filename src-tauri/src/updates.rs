@@ -55,20 +55,25 @@ fn file_name(version: &str, suffix: &str) -> String {
 
 fn eligible(current: &Version, release: &Release) -> Option<Version> {
     let version = Version::parse(release.tag_name.strip_prefix('v')?).ok()?;
-    let beta = !version.pre.is_empty();
     if release.draft
-        || release.prerelease != beta
+        || release.prerelease == version.pre.is_empty()
         || !version.build.is_empty()
-        || (beta
-            && (current.pre.is_empty()
-                || !version
-                    .pre
-                    .as_str()
-                    .strip_prefix("beta.")
-                    .is_some_and(|n| n.parse::<u64>().is_ok_and(|v| v > 0))))
         || version <= *current
     {
         return None;
+    }
+    if release.prerelease {
+        // Beta builds follow the RC channel too. Once promoted, never
+        // offer a beta from a later series to RC or stable users.
+        let (channel, number) = version.pre.as_str().split_once('.')?;
+        let allowed = match channel {
+            "beta" => current.pre.starts_with("beta."),
+            "rc" => current.pre.starts_with("beta.") || current.pre.starts_with("rc."),
+            _ => false,
+        };
+        if !allowed || number.parse::<u64>().ok()? == 0 {
+            return None;
+        }
     }
     Some(version)
 }

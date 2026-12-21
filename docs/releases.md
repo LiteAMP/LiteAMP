@@ -16,9 +16,10 @@ Use GNU Make, Node.js 24, Git, stable Rust and the [desktop prerequisites](user-
 | `make release:minor` | Increment the minor number, reset the patch to zero and stay on the current channel. |
 | `make release:major` | Increment the major number, reset the minor and patch to zero and stay on the current channel. |
 | `make release:beta` | Increment the current beta counter or start testing the next patch at `beta.1`. |
+| `make release:rc` | Promote a beta to the first release candidate for that version, increment an existing RC, or start an RC for the next stable patch. |
 | `make release 1.0.0-beta.1` | Build an exact version. Rebuilding the current version is allowed. Downgrades are blocked. |
 
-During the beta, `make release` increments the beta counter. Minor and major bumps start a new beta series at `beta.1`. **Use the beta counter for the current test cycle.** Moving to a later series would put the planned `1.0.0` below the current version.
+During prerelease testing, `make release` increments the current beta or RC number. Minor and major bumps restart that channel at 1. For the first stable release, keep the base version at `1.0.0` throughout the beta and RC cycle.
 
 Add `DRY_RUN=1` to any release shortcut to preview it without editing files, building or contacting GitHub. The following commands preview the next beta and then build the current version locally.
 
@@ -46,7 +47,7 @@ The preview command shows the proposed version and tag. It does not write files 
 | macOS on Apple silicon | .dmg and .app.tar.gz | Disk image verification, app bundle validation and both checksums |
 | Ubuntu 24.04 x64 | .deb | Architecture, version and checksum |
 
-For Debian, the beta version inside the package is `1.0.0~beta.1` so an upgrade to `1.0.0` sorts correctly. LiteAMP and the download name use standard semantic versioning.
+Debian package versions sort as `1.0.0~beta.4`, then `1.0.0~rc.1`, then `1.0.0`. LiteAMP and the download name use standard semantic versioning.
 
 ## Create a draft when ready to share
 
@@ -77,7 +78,15 @@ The draft step reads the repository Actions secret `LITEAMP_UPDATER_PRIVATE_KEY`
 
 [The signing script](../scripts/updater.mjs) uses the locked Tauri CLI and signs the final Windows installer, macOS app archive and Debian package with the release version. The manifest `latest.json` contains the download URLs and signatures for each platform. The macOS disk image is for manual installs. [Updater signatures](https://v2.tauri.app/plugin/updater/) are separate from operating system publisher certificates and macOS notarization.
 
-## Beta acceptance checks
+## Rehearse the first RC upgrade
+
+Published beta.2 and beta.3 clients only discover newer betas and stable releases. When the builds are ready for release, publish **1.0.0-beta.4** as a signed bridge before **1.0.0-rc.1**. Keep the bridge available after the RC goes live. A beta.3 user checks for updates, accepts the bridge, restarts and checks again for the RC. A manual RC install also works. Future RC builds follow newer RC and stable versions. Stable builds only offer stable versions.
+
+For an unpublished test, use **Actions → Desktop → Run workflow** on the reviewed upgrade branch or main and enable **Test signed upgrades**. The workflow uses the published beta.3 checksums and update signature, builds beta.4 and rc.1 in throwaway checkouts, and signs only the native update payloads using the existing Actions key. It verifies the selection rules with simulated release metadata and Tauri's verifier, including rejection of altered bytes, changed versions and replay. It then installs each version on a fresh hosted machine, opens the installed executable and checks the same workspace and marker file. The app instances have no running services and are terminated after the checks. macOS uses a temporary app directory.
+
+This test creates no Git refs, release drafts or downloadable packages. It exercises the native installers separately from update discovery. After publication, also exercise the live update UI, cancellation and restart with a disposable workspace.
+
+## Prerelease acceptance checks
 
 - Download the files to one folder. Run `sha256sum -c SHA256SUMS` on Linux or `shasum -a 256 -c SHA256SUMS` on macOS. For an individual Windows download, compare `Get-FileHash .\LiteAMP-1.0.0-beta.1-windows-x64-setup.exe` with the matching line.
 - Test first installation and an upgrade on clean, disposable systems. Confirm **About LiteAMP** matches the tag. Back up databases before upgrading.

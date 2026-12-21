@@ -64,8 +64,8 @@ function fixture(t, initial = '0.6.0') {
   return { dir, run, verify }
 }
 
-test('release metadata separates beta tags from stable releases', () => {
-  for (const version of ['0.7.0-beta.1', '1.0.0-beta.21', '12.10.3-beta.100']) {
+test('release metadata separates beta and release candidate tags from stable releases', () => {
+  for (const version of ['0.7.0-beta.1', '1.0.0-beta.21', '12.10.3-beta.100', '1.0.0-rc.1', '12.10.3-rc.100']) {
     assert.deepEqual(parseVersion(version), { version, tag: 'v' + version, prerelease: true })
   }
   for (const version of ['1.0.0', '2.31.5']) {
@@ -76,8 +76,9 @@ test('release metadata separates beta tags from stable releases', () => {
 test('rejects malformed versions, unsupported release channels and stable versions below 1.0.0', () => {
   for (const version of [
     null, 1, ['1.0.0'], '', '0.6.0', '0.99.99', '1', '1.2', '01.0.0', '1.01.0', '1.0.01',
-    'v1.0.0', '1.0.0 ', '1.0.0\n', '1.0.0+build', '1.2.3-rc.1', '0.1.0-beta', '0.1.0-beta.0',
+    'v1.0.0', '1.0.0 ', '1.0.0\n', '1.0.0+build', '1.2.3-alpha.1', '0.1.0-beta', '0.1.0-beta.0',
     '0.1.0-beta.01', '1.0.0-beta.-1', '1.0.0-beta.1.1', '1.0.0-beta.1+extra',
+    '1.0.0-rc', '1.0.0-rc.0', '1.0.0-rc.01', '1.0.0-rc.-1', '1.0.0-RC.1', '1.0.0-rc.1.1', '1.0.0-rc.1+extra',
   ]) {
     assert.throws(() => parseVersion(version), /Expected/, String(version))
   }
@@ -88,7 +89,7 @@ test('set migrates the baseline and changes exactly eight fields, preserving for
   assert.deepEqual(versionFiles, Object.keys(files))
   const { dir, run, verify } = fixture(t)
   assert.equal(readVersion(dir), '0.6.0')
-  for (const version of ['0.7.0-beta.1', '0.7.0-beta.12', '1.0.0']) {
+  for (const version of ['0.7.0-beta.1', '0.7.0-beta.12', '1.0.0-rc.1', '1.0.0']) {
     const result = run('set', version)
     assert.equal(result.status, 0, result.stderr)
     assert.equal(readVersion(dir), version)

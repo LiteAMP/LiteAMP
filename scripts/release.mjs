@@ -1,20 +1,19 @@
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { parseVersion, readVersion, setVersion, versionFiles } from './version.mjs'
+import { parseVersion, readVersion, setVersion, versionFiles, versionParts } from './version.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const mainRef = 'refs/heads/main'
 
 function downgrade(current, target) {
-  const [from, oldBeta] = current.split('-beta.')
-  const [to, newBeta] = target.split('-beta.')
-  const before = from.split('.').map(BigInt)
-  const after = to.split('.').map(BigInt)
+  const before = versionParts(current)
+  const after = versionParts(target)
   for (const i of [0, 1, 2]) {
-    if (after[i] !== before[i]) return after[i] < before[i]
+    if (after.numbers[i] !== before.numbers[i]) return after.numbers[i] < before.numbers[i]
   }
-  // Stable follows every beta with the same major, minor and patch.
-  return newBeta !== undefined && (oldBeta === undefined || BigInt(newBeta) < BigInt(oldBeta))
+  const order = ['beta', 'rc', '']
+  if (after.channel !== before.channel) return order.indexOf(after.channel) < order.indexOf(before.channel)
+  return after.count < before.count
 }
 
 function git(...args) {
@@ -85,7 +84,7 @@ function publish({ version, tag }, needsCommit) {
 
 export function planRelease(version, stable) {
   const release = parseVersion(version)
-  if (release.prerelease && stable) throw new Error('Remove --stable for a beta release.')
+  if (release.prerelease && stable) throw new Error('Remove --stable for a prerelease.')
   if (!release.prerelease && !stable) throw new Error('Stable releases require --stable.')
   const current = readVersion()
   if (downgrade(current, version)) throw new Error('Cannot downgrade from ' + current + ' to ' + version + '.')

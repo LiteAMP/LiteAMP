@@ -5,12 +5,20 @@ import { fileURLToPath } from 'node:url'
 const root = fileURLToPath(new URL('../', import.meta.url))
 
 export function parseVersion(version) {
-  const pattern = /^(0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(-beta\.[1-9]\d*)?$/
+  const pattern = /^(0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(-(?:beta|rc)\.[1-9]\d*)?$/
   const match = typeof version === 'string' && pattern.exec(version)
   if (!match || (match[1] === '0' && !match[2])) {
-    throw new Error('Expected X.Y.Z-beta.N with a positive beta number or X.Y.Z starting at 1.0.0.')
+    throw new Error('Expected X.Y.Z-beta.N or X.Y.Z-rc.N with a positive number, or X.Y.Z starting at 1.0.0.')
   }
   return { version, tag: 'v' + version, prerelease: Boolean(match[2]) }
+}
+
+// Both callers have already validated the version. Use integer components
+// so the tenth build follows the ninth, including for long version numbers.
+export function versionParts(version) {
+  const [base, suffix = ''] = version.split('-')
+  const [channel, count = '0'] = suffix.split('.')
+  return { base, numbers: base.split('.').map(BigInt), channel, count: BigInt(count) }
 }
 
 function one(matches, field) {

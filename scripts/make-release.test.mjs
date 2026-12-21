@@ -63,12 +63,18 @@ function fixture(t, version = beta) {
 }
 
 for (const [current, targets] of [
-  [beta, ['1.0.0-beta.2', '1.0.0-beta.2', '1.1.0-beta.1', '2.0.0-beta.1', '1.0.0-beta.2']],
-  ['1.2.3', ['1.2.4', '1.2.4', '1.3.0', '2.0.0', '1.2.4-beta.1']],
+  [beta, ['1.0.0-beta.2', '1.0.0-beta.2', '1.1.0-beta.1', '2.0.0-beta.1', '1.0.0-beta.2', '1.0.0-rc.1']],
+  ['1.0.0-rc.9', ['1.0.0-rc.10', '1.0.0-rc.10', '1.1.0-rc.1', '2.0.0-rc.1', null, '1.0.0-rc.10']],
+  ['1.2.3', ['1.2.4', '1.2.4', '1.3.0', '2.0.0', '1.2.4-beta.1', '1.2.4-rc.1']],
 ]) {
   test('release shortcuts build once with synchronized versions from ' + current, options, t => {
-    for (const [i, suffix] of ['', ':patch', ':minor', ':major', ':beta'].entries()) {
+    for (const [i, suffix] of ['', ':patch', ':minor', ':major', ':beta', ':rc'].entries()) {
       const { cwd, run, builds } = fixture(t, current)
+      if (targets[i] === null) {
+        run(['release' + suffix], false)
+        assert.equal(builds(), '')
+        continue
+      }
       run(['release' + suffix])
       assert.equal(builds(), targets[i] + '\n', suffix)
       assert.equal(readVersion(cwd), targets[i])
@@ -85,12 +91,30 @@ test('explicit versions support beta and deliberate stable promotion', options, 
   assert.equal(readVersion(cwd), '1.0.0')
 })
 
+test('an exact RC can follow any beta, with explicit confirmation to promote to stable', options, t => {
+  const { cwd, run, builds } = fixture(t, '1.0.0-beta.99')
+  assert.match(run(['release:rc', 'PUSH=1', 'DRY_RUN=1']), /v1\.0\.0-rc\.1/)
+  run(['release', '1.0.0-rc.1'])
+  assert.equal(readVersion(cwd), '1.0.0-rc.1')
+  assert.equal(builds(), '1.0.0-rc.1\n')
+
+  const rc = fixture(t, '1.0.0-rc.10')
+  rc.run(['release', '1.0.0-beta.99'], false)
+  rc.run(['release', '1.0.0-rc.9'], false)
+  rc.run(['release', '1.0.0'], false)
+  rc.run(['release', '1.0.0', 'PUSH=1', 'DRY_RUN=1'], false)
+  rc.run(['release:rc', 'STABLE=1'], false)
+  rc.run(['release', '1.0.0', 'STABLE=1'])
+  assert.equal(rc.builds(), '1.0.0\n')
+})
+
 test('previews and rejected goals leave all six files untouched and run no build', options, t => {
   const { cwd, run, builds } = fixture(t)
   assert.match(run(['release:minor', 'DRY_RUN=1']), /1\.1\.0-beta\.1/)
   assert.match(run(['release', 'DRY_RUN=1', 'PUSH=1']), /v1\.0\.0-beta\.2/)
   for (const args of [
     ['release:unknown'], ['release', 'release:patch'], ['release', '1.0.0-beta.0'],
+    ['release', '1.0.0-rc.0'], ['release', '1.0.0-rc.01'], ['release', '1.0.0-rc.1-beta.2'],
     ['release', '0.9.0-beta.1'], ['release', '1.2.3', 'unexpected'],
     ['release', 'STABLE=1'], ['release', 'PUSH=yes'], ['release', 'DRY_RUN=2'],
     ['release', 'DRY_RUN=$(file >expanded,1)invalid'],

@@ -1,10 +1,16 @@
 name: Desktop
+run-name: ${{ inputs.upgrade_test && 'Signed upgrade rehearsal for' || 'Desktop checks for' }} ${{ github.ref_name }}
 
 on:
   push:
     branches: ['**']
   pull_request:
   workflow_dispatch:
+    inputs:
+      upgrade_test:
+        description: Test signed upgrades from beta.3 via beta.4 to rc.1 on disposable machines
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       package:
@@ -28,6 +34,10 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: stable
     steps:
+      - name: Require a manual run on a reviewed upgrade branch
+        if: inputs.upgrade_test && (github.event_name != 'workflow_dispatch' || github.repository != 'LiteAMP/LiteAMP' || (github.ref != 'refs/heads/main' && github.ref != 'refs/heads/codex/rc-signing-upgrade'))
+        run: exit 1
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -68,16 +78,16 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - run: cargo fetch --locked --target host-tuple
       - name: Build the optimized native test app
-        if: ${{ !inputs.package }}
+        if: ${{ !inputs.package && !inputs.upgrade_test }}
         run: npm run native:build
 
       - name: Test the desktop and measure startup and idle memory
-        if: ${{ !inputs.package && runner.os != 'Linux' }}
+        if: ${{ !inputs.package && !inputs.upgrade_test && runner.os != 'Linux' }}
         timeout-minutes: 8
         run: npm run native:test
 
       - name: Test the Linux desktop under Xvfb and measure startup and idle memory
-        if: ${{ !inputs.package && runner.os == 'Linux' }}
+        if: ${{ !inputs.package && !inputs.upgrade_test && runner.os == 'Linux' }}
         timeout-minutes: 8
         env:
           GDK_BACKEND: x11
@@ -86,7 +96,7 @@ jobs:
         run: dbus-run-session -- xvfb-run -a -s "-screen 0 1440x1000x24" npm run native:test
 
       - name: Upload native measurements
-        if: ${{ !cancelled() && !inputs.package }}
+        if: ${{ !cancelled() && !inputs.package && !inputs.upgrade_test }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: native-metrics-${{ runner.os }}-${{ runner.arch }}
@@ -105,6 +115,42 @@ jobs:
 
       - name: Check for unexpected version or dependency changes
         run: git diff --exit-code -- Cargo.lock package-lock.json package.json src-tauri/tauri.conf.json crates/engine/Cargo.toml src-tauri/Cargo.toml
+
+      # All three versions stay on this disposable runner. The signer alone
+      # receives the key. These jobs have no release or repository write access.
+      - name: Fetch the pinned beta.3 and build beta.4 and rc.1
+        if: inputs.upgrade_test
+        run: node scripts/upgrade-rehearsal.mjs prepare
+
+      - name: Check that the rehearsal restored the original manifests
+        if: inputs.upgrade_test
+        run: git diff --exit-code -- Cargo.lock package-lock.json package.json src-tauri/tauri.conf.json crates/engine/Cargo.toml src-tauri/Cargo.toml
+
+      - name: Sign the native test packages
+        if: github.event_name == 'workflow_dispatch' && inputs.upgrade_test
+        env:
+          LITEAMP_UPDATER_PRIVATE_KEY: ${{ secrets.LITEAMP_UPDATER_PRIVATE_KEY }}
+        run: node scripts/upgrade-rehearsal.mjs sign
+
+      - name: Verify signed upgrades and reject corrupted or replayed packages
+        if: inputs.upgrade_test
+        env:
+          LITEAMP_UPGRADE_ROOT: ${{ github.workspace }}/release-output
+        run: cargo test --locked --offline -p liteamp verify_upgrade_chain -- --ignored --nocapture
+
+      - name: Install beta.3 and upgrade through the bridge to rc.1
+        if: inputs.upgrade_test && runner.os != 'Linux'
+        timeout-minutes: 12
+        run: node scripts/upgrade-install.mjs
+
+      - name: Install the Debian packages and verify upgraded workspace data
+        if: inputs.upgrade_test && runner.os == 'Linux'
+        timeout-minutes: 12
+        env:
+          GDK_BACKEND: x11
+          LIBGL_ALWAYS_SOFTWARE: '1'
+          WEBKIT_DISABLE_DMABUF_RENDERER: '1'
+        run: dbus-run-session -- xvfb-run -a -s "-screen 0 1440x1000x24" node scripts/upgrade-install.mjs
 
       - name: Upload verified package
         if: inputs.package

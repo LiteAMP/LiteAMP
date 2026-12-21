@@ -119,6 +119,111 @@ fn project_pins_and_ports_survive_default_changes_and_missing_binaries() {
 }
 
 #[test]
+fn beta_3_workspace_survives_upgrade_and_first_save() {
+    use serde_json::{json, Value};
+
+    let scratch = tempfile::tempdir().unwrap();
+    let home = scratch.path().join("workspace");
+    let sites = scratch.path().join("Dev sites");
+    let joomla = "a31748f4ce33432eb88c34e8febee501";
+    let blog = "a31748f4ce33432eb88c34e8febee502";
+    let data = home.join("projects").join(joomla);
+    let php = home.join("runtimes/php/8.4.1/php");
+    let fpm = php.with_file_name("php-fpm");
+    let default_php = home.join("runtimes/php/8.5.1/php");
+    let default_fpm = default_php.with_file_name("php-fpm");
+    let files = [
+        (php.clone(), b"PHP runtime".as_slice()),
+        (fpm.clone(), b"FPM runtime"),
+        (default_php.clone(), b"Default PHP runtime"),
+        (default_fpm.clone(), b"Default FPM runtime"),
+        (sites.join("Joomla/configuration.php"), b"<?php // 13308"),
+        (sites.join("Blog/wp-config.php"), b"<?php // 13306"),
+        (data.join("mysql/data/ibdata1"), b"\0MySQL\xff"),
+        (
+            data.join("postgresql/data/base/1/1234"),
+            b"\0PostgreSQL\xff",
+        ),
+    ];
+    for (path, bytes) in &files {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
+    // Keep beta.3's on-disk field names independent of today's Config serializer.
+    let mut expected = json!({
+        "discoveryRoot": sites,
+        "phpExtensions": {
+            (crate::extensions::key(&php.to_string_lossy())): {
+                "enabled": ["curl", "mysqli"], "branch": "8.4", "build": "",
+                "xdebug": { "enabled": true, "port": 9004, "start": "trigger", "path": null }
+            }
+        },
+        "projects": [{
+            "id": joomla, "name": "Joomla", "root": sites.join("Joomla"),
+            "template": "joomla", "adminUser": "editor", "pinned": true,
+            "host": "site.localhost", "aliases": ["preview.localhost"], "wildcard": true,
+            "port": 8080, "https": true, "httpsPort": 8443, "rewrite": "htaccess",
+            "mail": true, "mailPort": 1026, "mysql": true, "mariadb": false, "postgresql": true,
+            "phpRuntime": { "php": php, "fpm": fpm }, "mysqlPort": 13308, "postgresPort": 15434
+        }, {
+            "id": blog, "name": "Blog", "root": sites.join("Blog"),
+            "template": "wordpress", "adminUser": "writer", "pinned": false,
+            "host": "blog.localhost", "aliases": [], "wildcard": false,
+            "port": 8080, "https": false, "httpsPort": 8443, "rewrite": "inherit",
+            "mail": false, "mailPort": 1025, "mysql": true, "mariadb": true, "postgresql": false
+        }],
+        "selected": joomla,
+        "settings": {
+            "httpd": "", "php": default_php, "fpm": default_fpm,
+            "mysqld": "", "mariadbd": "", "postgres": "",
+            "mysqlPort": 13306, "postgresPort": 15432,
+            "apacheOptions": { "timeoutSec": 90, "keepAlive": true, "keepAliveTimeoutSec": 5,
+                "maxKeepAliveRequests": 100, "logLevel": "info", "frontController": true },
+            "phpOptions": { "debug": true, "memoryMb": 512, "uploadMb": 64, "postMb": 80,
+                "maxExecutionSec": 90, "maxInputSec": 60, "maxInputVars": 2000,
+                "maxFileUploads": 20, "opcache": false },
+            "mysqlOptions": { "maxConnections": 48, "bufferPoolMb": 64, "maxPacketMb": 64,
+                "waitTimeoutSec": 28800, "slowQueryLog": true, "longQueryMs": 500 },
+            "postgresOptions": { "maxConnections": 40, "sharedBuffersMb": 32, "workMemMb": 4,
+                "maintenanceWorkMemMb": 64, "statementTimeoutMs": 5000, "slowQueryMs": -1 }
+        },
+        "launch": { "startServices": false, "startInTray": true, "closeToTray": true },
+        "archived": []
+    });
+    let file = home.join("projects.json");
+    let before = serde_json::to_vec(&expected).unwrap();
+    fs::write(&file, &before).unwrap();
+    let mut manager = Manager::open(home.clone()).unwrap();
+    let snapshot = manager.snapshot();
+    assert_eq!(snapshot.selected, joomla);
+    assert!(snapshot.mysql_initialized && snapshot.running_projects.is_empty());
+    assert_eq!(snapshot.services[1].version, "8.4.1");
+    assert_eq!(snapshot.services[2].port, Some(13308));
+    assert_eq!(snapshot.services[3].port, Some(15434));
+    assert_eq!(
+        serde_json::to_value(snapshot.launch).unwrap(),
+        expected["launch"]
+    );
+    assert_eq!(fs::read(&file).unwrap(), before);
+
+    // Changing selection persists the full workspace. Only that field should change.
+    manager.select(blog.into()).unwrap();
+    drop(manager);
+    expected["selected"] = json!(blog);
+    let saved: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(saved, expected);
+    let snapshot = Manager::open(home).unwrap().snapshot();
+    assert_eq!(snapshot.selected, blog);
+    assert_eq!(snapshot.services[1].version, "8.5.1");
+    assert_eq!(snapshot.services[2].port, Some(13306));
+    assert_eq!(snapshot.services[3].port, Some(15432));
+    for (path, bytes) in files {
+        assert_eq!(fs::read(&path).unwrap(), bytes, "{}", path.display());
+    }
+}
+
+#[test]
 fn legacy_workspaces_keep_launch_disabled_without_a_rewrite() {
     let (_scratch, manager) = workspace();
     let home = manager.home.clone();

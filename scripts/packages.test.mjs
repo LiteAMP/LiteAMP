@@ -9,6 +9,8 @@ import { releaseInfo, stage, verify } from './packages.mjs'
 import { createDraft } from './draft.mjs'
 
 const beta = releaseInfo('v1.0.0-beta.1', '1.0.0-beta.1')
+const bridge = releaseInfo('v1.0.0-beta.4', '1.0.0-beta.4')
+const rc = releaseInfo('v1.0.0-rc.1', '1.0.0-rc.1')
 const stable = releaseInfo('v1.0.0', '1.0.0')
 
 function scratch(t) {
@@ -73,7 +75,7 @@ function fakeSigner(info, { id = 1, version = info.version } = {}) {
 }
 
 test('an exact tag is required, with no channel or version substitution', () => {
-  for (const tag of ['v1.0.0', 'v1.0.0-beta.2', '1.0.0-beta.1', 'v1.0.0-beta.1/other']) {
+  for (const tag of ['v1.0.0', 'v1.0.0-beta.2', 'v1.0.0-rc.1', '1.0.0-beta.1', 'v1.0.0-beta.1/other']) {
     assert.throws(() => releaseInfo(tag, beta.version), /Expected tag/)
   }
 })
@@ -121,7 +123,7 @@ test('macOS stages the DMG and a single-root app archive with executable and no 
 })
 
 test('only the four verified assets, their checksums and the signed update feed reach a draft', t => {
-  for (const info of [beta, stable]) {
+  for (const info of [beta, bridge, rc, stable]) {
     const { root, files } = fixtures(t, info)
     writeFileSync(join(root, 'not-an-installer.txt'), 'ignore me')
     const calls = []
@@ -133,6 +135,13 @@ test('only the four verified assets, their checksums and the signed update feed 
     assert.ok(args.includes('--draft') && args.includes('--verify-tag'))
     assert.equal(args.includes('--prerelease'), info.prerelease)
     assert.equal(args.includes('--latest=false'), info.prerelease)
+    const notes = args[args.indexOf('--notes') + 1]
+    assert.equal(notes.includes('Beta for testing'), info === beta || info === bridge)
+    assert.equal(notes.includes('updater bridge for 1.0.0-beta.2 and 1.0.0-beta.3'), info === bridge)
+    assert.equal(notes.includes('find and install release candidates'), info === bridge)
+    assert.equal(notes.includes('Release candidate for testing'), info === rc)
+    assert.equal(notes.includes('1.0.0-beta.2 or 1.0.0-beta.3, install 1.0.0-beta.4 first'), info === rc)
+    assert.equal(notes.includes('install this release candidate manually'), info === rc)
     const manifest = join(root, info.version, 'SHA256SUMS')
     const latest = join(root, info.version, 'latest.json')
     assert.deepEqual(args.slice(-6).sort(), [...files, manifest, latest].sort())
@@ -189,18 +198,27 @@ test('existing releases and drafts are never overwritten', t => {
   }), /already exists/)
 })
 
-test('Debian treats the stable package as an upgrade from the beta', { skip: process.platform !== 'linux' }, t => {
+test('Debian upgrades beta to release candidate to stable in order', { skip: process.platform !== 'linux' }, t => {
   const root = scratch(t)
   const pkg = join(root, 'fixture')
   mkdirSync(join(pkg, 'DEBIAN'), { recursive: true })
   mkdirSync(join(root, 'deb'))
-  writeFileSync(join(pkg, 'DEBIAN', 'control'), [
-    'Package: liteamp', 'Architecture: amd64', 'Version: ' + beta.version,
-    'Maintainer: Test <test@example.test>', 'Description: Test only', '',
-  ].join('\n'))
-  execFileSync('dpkg-deb', ['--root-owner-group', '-b', pkg, join(root, 'deb', 'liteamp_' + beta.version + '_amd64.deb')])
-  const { path } = stage(beta, 'linux-x64', root, root)
-  const version = execFileSync('dpkg-deb', ['-f', path, 'Version'], { encoding: 'utf8' }).trim()
-  assert.equal(version, '1.0.0~beta.1')
-  execFileSync('dpkg', ['--compare-versions', version, 'lt', stable.version])
+  let previous
+  for (const [info, expected] of [
+    [releaseInfo('v1.0.0-beta.3', '1.0.0-beta.3'), '1.0.0~beta.3'],
+    [rc, '1.0.0~rc.1'],
+    [stable, '1.0.0'],
+  ]) {
+    writeFileSync(join(pkg, 'DEBIAN', 'control'), [
+      'Package: liteamp', 'Architecture: amd64', 'Version: ' + info.version,
+      'Maintainer: Test <test@example.test>', 'Description: Test only', '',
+    ].join('\n'))
+    const source = join(root, 'deb', 'liteamp_' + info.version + '_amd64.deb')
+    execFileSync('dpkg-deb', ['--root-owner-group', '-b', pkg, source])
+    const { path } = stage(info, 'linux-x64', root, root)
+    const version = execFileSync('dpkg-deb', ['-f', path, 'Version'], { encoding: 'utf8' }).trim()
+    assert.equal(version, expected)
+    if (previous) execFileSync('dpkg', ['--compare-versions', previous, 'lt', version])
+    previous = version
+  }
 })

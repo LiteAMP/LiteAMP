@@ -95,10 +95,12 @@ test('make release PUSH=1 sends the next beta to a local Git fixture only', t =>
 test('a preview and rejected inputs run no Git commands and write no versions', (t) => {
   const { cwd, trace, succeeds, fails } = fixture(t, false)
   assert.match(succeeds(next), /Dry run/)
+  assert.match(succeeds('1.0.0-rc.1'), /Dry run/)
   assert.match(succeeds(initial), /No commit/)
   assert.match(succeeds('1.0.0', '--stable'), /Dry run/)
   fails(/require --stable/, '1.0.0', '--push')
   fails(/Remove --stable/, next, '--stable', '--push')
+  fails(/Remove --stable/, '1.0.0-rc.1', '--stable')
   fails(/downgrade/, '1.0.0-beta.8', '--push')
   fails(/downgrade/, '0.99.99-beta.11', '--push')
   fails(/Expected/, 'v1.0.0', '--push')
@@ -135,6 +137,7 @@ test('same version only tags, and stable promotion prevents a return to beta', (
   assert.equal(readVersion(cwd), '1.0.0')
   assert.equal(origin('rev-parse', 'v1.0.0^{}'), git('rev-parse', 'HEAD'))
   fails(/downgrade/, next, '--push')
+  fails(/downgrade/, '1.0.0-rc.42')
 })
 
 test('requires main, clean tracked files and index, and all six files under version control', (t) => {

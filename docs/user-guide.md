@@ -344,7 +344,9 @@ Turn off **Step debugging** and apply to unload Xdebug for that build. The downl
 
 Open **About LiteAMP**. If your build has no **Check for updates** button, [install the latest version manually](#install-liteamp).
 
-LiteAMP checks GitHub once a day by default. A badge beside **About LiteAMP** indicates an available update. To check on demand, open **About LiteAMP → Check for updates**. You can turn off **Check GitHub daily for LiteAMP updates** there. Beta builds receive newer beta and stable releases. Stable builds receive stable releases only. Drafts and unpublished tags stay hidden.
+LiteAMP checks GitHub once a day by default. A badge beside **About LiteAMP** indicates an available update. To check on demand, open **About LiteAMP → Check for updates**. You can turn off **Check GitHub daily for LiteAMP updates** there. Beta builds from 1.0.0-beta.4 can receive release candidates as well as newer betas and stable releases. Release candidates receive newer candidates and stable releases. Stable builds receive stable releases only. Drafts and unpublished tags stay hidden.
+
+If you use beta.2 or beta.3, install beta.4 when it becomes available, restart LiteAMP, then check again for the first release candidate. You can also install a published RC manually. Back up projects and databases before upgrading.
 
 1. Back up your databases, save or revert any pending settings and let Composer finish.
 2. Select **Download & install** or **Stop services & update**. LiteAMP shows progress and lets you cancel the download. It verifies the package's signature and version before stopping services across all projects.
