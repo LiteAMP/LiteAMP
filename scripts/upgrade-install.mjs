@@ -18,6 +18,9 @@ assert(['win32-x64', 'darwin-arm64', 'linux-x64'].includes(target), 'Unsupported
 const windows = platform === 'win32'
 const mac = platform === 'darwin'
 const id = 'dev.liteamp.desktop'
+// The Debian package name is derived from the product name, while the
+// installed executable keeps the Cargo binary name /usr/bin/liteamp.
+const debPackage = 'lite-amp'
 const dataRoot = windows ? env.LOCALAPPDATA : mac ? join(homedir(), 'Library/Application Support')
   : env.XDG_DATA_HOME || join(homedir(), '.local/share')
 assert(isAbsolute(dataRoot), 'Missing local app data directory')
@@ -49,7 +52,7 @@ if (windows) {
   absent(join(homedir(), 'Applications/LiteAMP.app'))
 } else {
   absent('/usr/bin/liteamp')
-  assert.equal(spawnSync('dpkg-query', ['--status', 'liteamp']).status, 1, 'Expected no installed LiteAMP package')
+  assert.equal(spawnSync('dpkg-query', ['--status', debPackage]).status, 1, 'Expected no installed LiteAMP package')
 }
 
 const packages = versions.map((version, i) => {
@@ -97,11 +100,11 @@ function install(version, i) {
     return join(bundle, 'Contents/MacOS', executable)
   }
   const deb = version.replace('-', '~')
-  assert.equal(run('dpkg-deb', '-f', file, 'Package'), 'liteamp')
+  assert.equal(run('dpkg-deb', '-f', file, 'Package'), debPackage)
   assert.equal(run('dpkg-deb', '-f', file, 'Version'), deb)
   if (i) run('dpkg', '--compare-versions', versions[i - 1].replace('-', '~'), 'lt', deb)
   run('sudo', '-n', 'dpkg', '-i', file)
-  const status = run('dpkg-query', '--status', 'liteamp')
+  const status = run('dpkg-query', '--status', debPackage)
   assert.match(status, /^Status: install ok installed$/m)
   assert.equal(status.match(/^Version: (.+)$/m)?.[1], deb)
   return '/usr/bin/liteamp'
