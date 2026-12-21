@@ -2,10 +2,34 @@ use super::{io_error, DbServer, Engine};
 use std::{
     io::{self, Read},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
-    process::{Child, Output},
+    process::{Child, Command, ExitStatus, Output},
     thread,
     time::{Duration, Instant},
 };
+
+// Only short-lived setup utilities can be terminated on a deadline. Keep
+// their children in the same private job/group so a timed-out install cannot
+// continue writing into a discarded staging directory.
+pub(super) fn helper(
+    command: &mut Command,
+    step: &str,
+    timeout: Duration,
+) -> Result<ExitStatus, String> {
+    let started = Instant::now();
+    let mut child = crate::child_group::ChildGroup::spawn(command).map_err(io_error)?;
+    loop {
+        if child.exited().map_err(io_error)? {
+            return child.finish().map_err(io_error);
+        }
+        if started.elapsed() >= timeout {
+            return Err(format!(
+                "{step} timed out after {} seconds. Check the runtime, free disk space and folder permissions, then retry.",
+                started.elapsed().as_secs()
+            ));
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
 
 /// Called during an explicit start, never from the periodically refreshed UI.
 /// A previous service can still be releasing its socket at sign-in or restart.
@@ -77,8 +101,10 @@ fn mysql_ready(addr: SocketAddr) -> bool {
 }
 
 impl DbServer {
+    // Standalone engine callers have no service monitor. The desktop
+    // workspace retains its staged children directly in Manager instead.
     pub(super) fn failed_start(mut self, reason: String) -> String {
-        if self.stop().is_ok() || self.engine != Engine::MySql || !self.is_running() {
+        if self.stop().is_ok() || !self.is_running() {
             return reason;
         }
         // Windows may not yet have created the shutdown event during recovery.
@@ -87,7 +113,7 @@ impl DbServer {
         // to exit or act on a PID read from disk.
         let worker = thread::Builder::new().spawn(move || {
             while self.is_running() {
-                if self.stop_mysql().is_ok() {
+                if self.request_stop().is_ok() {
                     let _ = self.child.wait();
                     break;
                 }
@@ -155,6 +181,43 @@ mod tests {
             });
             wait_for_port("MySQL", port).unwrap();
         });
+    }
+
+    #[test]
+    fn initialization_timeout_reaps_setup_helper_and_allows_a_retry() {
+        const MODE: &str = "LITEAMP_TEST_DATABASE_INIT";
+        if let Some(mode) = std::env::var_os(MODE) {
+            if mode == "stall" {
+                thread::sleep(Duration::from_secs(12));
+            }
+            return;
+        }
+        let sandbox = tempfile::tempdir().unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "db::startup::tests::initialization_timeout_reaps_setup_helper_and_allows_a_retry",
+            ])
+            .current_dir(sandbox.path())
+            .stdout(std::process::Stdio::null());
+        let start = Instant::now();
+        let error = helper(
+            command.env(MODE, "stall"),
+            "Database initialization",
+            Duration::from_millis(150),
+        )
+        .unwrap_err();
+        assert!(error.contains("Database initialization timed out"));
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(helper(
+            command.env(MODE, "retry"),
+            "Database initialization",
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .success());
+        sandbox.close().unwrap();
     }
 
     #[test]

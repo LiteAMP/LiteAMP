@@ -1350,7 +1350,15 @@ mod tests {
             fs::remove_dir(&config).unwrap();
             fs::rename(backup, config).unwrap();
             check(&w, original);
+            w.site_snapshot("Original port").unwrap();
+            let snapshot = w.site_snapshots().unwrap().remove(0);
+            assert!(!snapshot.databases.is_empty());
             w.save_project_ports(edit.clone()).unwrap();
+            check(&w, port);
+            // Import the original SQL and files onto the new listener. The
+            // CMS should still query the live site through its project pin.
+            w.site_restore(&snapshot.id).unwrap();
+            assert!(w.snapshot().cms_warning.is_none());
             check(&w, port);
             // A project from a previous version may have an out-of-date host.
             let updated = fs::read_to_string(&file).unwrap();
@@ -1370,6 +1378,33 @@ mod tests {
             w.save_settings(settings).unwrap();
             w.control(Action::Start, None, None).unwrap();
             check(&w, port);
+            w.stop_all().unwrap();
+            w.remove(site.id.clone()).unwrap();
+            let mut settings = w.cfg.settings.clone();
+            settings.mysql_port = original;
+            w.save_settings(settings).unwrap();
+            let mut draft = site.clone();
+            draft.id.clear();
+            draft.mysql = false;
+            // Fail the final write during reattachment. The configuration
+            // file and archived project must both remain available for retry.
+            let config = w.home.join("projects.json");
+            let backup = w.home.join("saved-settings");
+            fs::rename(&config, &backup).unwrap();
+            fs::create_dir(&config).unwrap();
+            assert!(w.save_project(draft.clone()).is_err());
+            fs::remove_dir(&config).unwrap();
+            fs::rename(backup, config).unwrap();
+            assert!(w.archived_project(&draft.root).is_some());
+            assert!(fs::read_to_string(&file)
+                .unwrap()
+                .contains(&format!("127.0.0.1:{port}")));
+            w.save_project(draft).unwrap();
+            assert_eq!(w.cfg.selected, site.id);
+            assert!(w.cfg.current().mysql);
+            assert!(w.snapshot().cms_warning.is_none());
+            w.control(Action::Start, None, None).unwrap();
+            check(&w, original);
             w.stop_all().unwrap();
         }
     }

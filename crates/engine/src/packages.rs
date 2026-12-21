@@ -613,14 +613,30 @@ impl Manager {
     pub fn runtime_packages(&self, catalog: &Catalog) -> Vec<RuntimePackage> {
         #[cfg(unix)]
         return catalog.system.iter().map(|item| {
+            // The package manager can report a different installation than
+            // the executable selected in Settings. Never run it for a label.
+            let path = item.id.path(&self.cfg.settings);
+            let installed = Path::new(path).is_file().then(|| {
+                let label = if item.id == Php {
+                    crate::php_versions::php_version(path)
+                } else {
+                    known_version(path)
+                };
+                if label == "—" { "Configured path".to_owned() } else { label }
+            });
             let mut note = item.note.clone();
+            if let Some(system) = &item.installed {
+                if Some(system) != installed.as_ref() {
+                    note = format!("System package {system}. {note}");
+                }
+            }
             if matches!(item.id, Mysql | Postgresql) {
                 note.push_str(" Back up existing databases and check migration requirements before upgrading.");
             }
             RuntimePackage {
                 id: item.id,
                 mariadb: false,
-                installed: item.installed.clone(),
+                installed,
                 version: item.version.clone(),
                 size: 0,
                 status: "manual",
@@ -906,6 +922,36 @@ impl Release {
         }
         self.progress(notify, "extract", self.size)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn local_runtime_inventory_follows_saved_paths_without_refreshing_the_catalog() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut manager = Manager::open(temp.path().to_owned()).unwrap();
+    let catalog = Catalog::default();
+    let php = |workspace: &Manager| {
+        workspace
+            .runtime_packages(&catalog)
+            .into_iter()
+            .find(|r| r.id == Php)
+            .unwrap()
+    };
+    manager.cfg.settings.php.clear();
+    assert_eq!(php(&manager).installed, None);
+    let custom = temp.path().join("php8.4");
+    fs::write(&custom, []).unwrap();
+    manager.cfg.settings.php = custom.to_string_lossy().into_owned();
+    let custom_pkg = php(&manager);
+    assert!(custom_pkg.installed.is_some());
+    #[cfg(unix)]
+    assert_eq!(custom_pkg.installed.as_deref(), Some("8.4"));
+    if MANAGED {
+        assert_eq!(custom_pkg.installed.as_deref(), Some("Custom path"));
+        assert!(custom_pkg.note.contains("managed copy"));
+    }
+    manager.cfg.settings.php.clear();
+    assert_eq!(php(&manager).installed, None);
 }
 
 #[cfg(all(test, windows, target_arch = "x86_64"))]

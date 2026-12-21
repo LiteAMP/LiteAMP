@@ -18,6 +18,7 @@ use uuid::Uuid;
 mod clone;
 pub(super) mod cms;
 mod files;
+mod reconnect;
 #[cfg(test)]
 mod tests;
 
@@ -105,6 +106,13 @@ fn targets(ids: &[ServiceId]) -> Targets {
 }
 
 impl Manager {
+    pub(super) fn report_cms_warning(&mut self, warning: Option<String>) {
+        if let Some(message) = warning {
+            self.record("LiteAMP", message.clone());
+            self.pending_cms_warning = Some(message);
+        }
+    }
+
     fn database_label(&self, id: ServiceId) -> &'static str {
         if id == MYSQL {
             self.cfg.current().mysql_name()
@@ -238,6 +246,7 @@ impl Manager {
         report.phase("pause");
         self.reconcile();
         let id = self.cfg.selected.clone();
+        self.require_shutdown_complete(Some(&id))?;
         let previous = self.targets(&id);
         let needed = targets(dbs);
         if previous.web {
@@ -411,6 +420,16 @@ impl Manager {
         {
             return Err(MISMATCH.into());
         }
+        // Verify the original fingerprint first. Retarget the staged copy
+        // only, before pausing services or importing the first database.
+        let site = self.cfg.current();
+        let port = site.mysql_port.unwrap_or(self.cfg.settings.mysql_port);
+        let mut cms_warning = None;
+        if let Some(change) = cms::prepare_recovery(site, &next, port, &mut cms_warning) {
+            change
+                .apply()
+                .map_err(|e| format!("Could not update the restored database connection. {e}"))?;
+        }
         fs::set_permissions(&next, files::plain(&root)?.permissions()).map_err(err)?;
         self.paused_site(&dbs, report, |w| {
             if w.site_root()? != root {
@@ -464,6 +483,7 @@ impl Manager {
                 .map_err(|e| format!("Site restored. Could not clean up temporary files. {e}"))
         })?;
         self.record("LiteAMP", "Site restored. A safety snapshot was saved.");
+        self.report_cms_warning(cms_warning);
         Ok(())
     }
 }

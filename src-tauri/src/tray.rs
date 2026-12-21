@@ -132,6 +132,8 @@ pub fn dashboard(app: &AppHandle, page: &str) -> Result<(), String> {
     if !matches!(
         page,
         "overview"
+            | "about"
+            | "close"
             | "settings"
             | "logs"
             | "mail"

@@ -63,6 +63,42 @@
     open('About LiteAMP')
     await visible('dialog[open] .daily')
     document.querySelector('dialog[open] [aria-label="Close dialog"]').click()
+    // Model a completed check from the other WebView in this isolated profile.
+    // Opening the notice must leave the install decision to the user.
+    const key = 'liteamp.updates.last'
+    const { version } = await invoke('app_info')
+    const newValue = JSON.stringify({
+      version, attempted: Date.now(), checked: true, latest: { version: '99.0.0', size: 4200000 },
+    })
+    localStorage.setItem(key, newValue)
+    window.dispatchEvent(new StorageEvent('storage', { key, newValue }))
+    await visible('.update-banner button.primary')
+    document.querySelector('.update-banner button.primary').click()
+    await visible('dialog[open] .release .btn.primary:enabled')
+    if (document.querySelector('dialog .release strong').textContent !== 'LiteAMP 99.0.0') throw new Error('Wrong offer')
+    document.querySelector('dialog[open] [aria-label="Close dialog"]').click()
+    document.querySelector('.update-banner .text-btn').click()
+    await frame()
+    if (document.querySelector('.update-banner') || !document.querySelector('.update-available')) throw new Error('Reminder failed')
+    localStorage.removeItem(key)
+    localStorage.removeItem('liteamp.updates.reminder')
+    stage = 'settings'
+    await invoke('show_dashboard', { page: 'runtimes' })
+    await visible('details.paths summary')
+    document.querySelector('details.paths summary').click()
+    await visible('details.paths #php:enabled')
+    const input = document.querySelector('details.paths #php')
+    const original = input.value
+    input.value = original + '-draft'
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    await visible('.settings-shell .marker')
+    await invoke('native_stage', { stage: 'quit-edited' })
+    await visible('dialog[open] button.danger')
+    document.querySelector('dialog[open] [aria-label="Close dialog"]').click()
+    if (input.value !== original + '-draft' || !input.isConnected) throw new Error('Draft lost on cancel')
+    input.value = original
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    await frame()
     stage = 'overview'
     open('Overview')
     await visible(dashboard)

@@ -2,6 +2,7 @@
   import { onMount, untrack } from 'svelte'
   import {
     chooseRoot,
+    projectOptions,
     refreshTemplateCatalog,
     templateCatalog,
     type Snapshot,
@@ -60,7 +61,7 @@
     focusPhp?: boolean
     disabled: boolean
     dismiss: () => void
-    save: (project: Project, mode: ProjectSaveMode) => void
+    save: (project: Project, mode: ProjectSaveMode, archivedId?: string) => void
     create: (request: CreateTemplate) => Promise<void>
     creating: boolean
     settings: () => void
@@ -111,7 +112,63 @@
   const restart = $derived(modeOnSave === 'restartPorts')
   let choosing = $state(false)
   let failure = $state('')
-  const message = $derived(failure || addressError || error)
+  let checking = $state(false)
+  let lookupError = $state('')
+  let retry = $state(0)
+  let initialized = $state(false)
+  let archived = $state.raw<Project | null>(null)
+  const message = $derived(lookupError || failure || addressError || error)
+  const databaseDisabled = $derived(disabled || checking || !!lookupError)
+  const lookupRoot = $derived(fresh ? draft.root.trim() : '')
+  const selectedLock = $derived(project.id === snapshot.selected ? !!snapshot.mysqlInitialized : undefined)
+
+  function savedOptions(site: Project) {
+    const { mysql, mariadb, postgresql, mysqlPort, postgresPort, phpRuntime } = site
+    return { mysql, mariadb, postgresql, mysqlPort, postgresPort, phpRuntime }
+  }
+
+  let beforeArchive: ReturnType<typeof savedOptions> | undefined
+  $effect(() => {
+    const id = project.id
+    const root = lookupRoot
+    retry
+    lookupError = ''
+    checking = false
+    initialized = false
+    archived = null
+    if (beforeArchive) {
+      Object.assign(draft, beforeArchive)
+      beforeArchive = undefined
+    }
+    if (id && selectedLock !== undefined) {
+      initialized = selectedLock
+      return
+    }
+    if (!id && !root) return
+    // Avoid work on each keystroke and ignore results for a previous folder.
+    checking = true
+    let cancelled = false
+    const timer = setTimeout(async () => {
+      try {
+        const [previous, locked] = await projectOptions(id, root)
+        if (cancelled) return
+        initialized = locked
+        if (previous) {
+          beforeArchive = savedOptions(draft)
+          Object.assign(draft, savedOptions(previous))
+          archived = previous
+        }
+      } catch (err) {
+        if (!cancelled) lookupError = errorText(err)
+      } finally {
+        if (!cancelled) checking = false
+      }
+    }, id ? 0 : 180)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  })
 
   let mode = $state<'existing' | TemplateId>('existing')
   const options = [
@@ -184,7 +241,7 @@
 
   function submit(event: SubmitEvent) {
     event.preventDefault()
-    if (disabled || choosing || conflict) return
+    if (databaseDisabled || choosing || conflict) return
     const { name, root } = next
     const others = snapshot.projects.filter((p) => p.id !== project.id)
     if (!root || !name) {
@@ -194,7 +251,7 @@
     } else {
       failure = ''
       validateAddress = true
-      if (!addressError) save(next, modeOnSave)
+      if (!addressError) save(next, modeOnSave, archived?.id)
       else {
         section = domainIssue(site, snapshot)?.section ?? 'address'
         addressOpen = true
@@ -285,7 +342,10 @@
             <input type="checkbox" bind:checked={draft.pinned} {disabled} />Pin to sidebar
           </label>
         </div>
-        <PhpPicker bind:draft bind:choosing {snapshot} {disabled} {focusPhp} />
+        {#if archived}
+          <small role="status" class="note break">Found {archived.name}. We’ve filled in its PHP and database settings. You can review them before adding the project.</small>
+        {/if}
+        <PhpPicker bind:draft bind:choosing {snapshot} disabled={databaseDisabled} {focusPhp} />
         <ProjectAddress bind:draft bind:automatic bind:section {project} {snapshot} {disabled} bind:open={addressOpen} />
         <div class="field">
           Start with Apache and PHP
@@ -296,11 +356,11 @@
                   type="checkbox"
                   checked={draft[id]}
                   onchange={(event) => toggleDatabase(id, event.currentTarget.checked)}
-                  {disabled}
+                  disabled={databaseDisabled}
                 />
                 {#if id === 'mysql'}
                   <Icon name="database" />
-                  {draft.mysql || (project.id === snapshot.selected && snapshot.mysqlInitialized)
+                  {draft.mysql || initialized
                     ? serviceName(id, draft)
                     : 'MySQL / MariaDB'}
                 {:else}
@@ -316,7 +376,7 @@
           </div>
         </div>
         {#if draft.mysql || draft.postgresql || portFocus}
-          <DatabasePorts bind:draft {project} {snapshot} {disabled} focus={portFocus} />
+          <DatabasePorts bind:draft project={archived ?? project} {snapshot} disabled={databaseDisabled} initialized={initialized || checking || !!lookupError} focus={portFocus} />
         {/if}
         {#if draft.mail}
           <div class="fields smtp">
@@ -349,6 +409,7 @@
         {/if}
         {#if message}
           <div role="alert" class="field-error break">{message}</div>
+          {#if lookupError}<button class="text-btn" type="button" onclick={() => retry++}>Retry</button>{/if}
         {:else if conflict}
           <small role="status" class="note break">{conflict}</small>
         {:else if launchConflict}
@@ -359,7 +420,7 @@
             <button type="button" class="btn danger" onclick={remove} {disabled}>Remove</button>
           {/if}
           <button type="button" class="btn" onclick={dismiss} {disabled}>Cancel</button>
-          <button class="btn primary" type="submit" disabled={choosing || disabled || !!conflict}>
+          <button class="btn primary" type="submit" disabled={choosing || databaseDisabled || !!conflict}>
             {disabled ? 'Saving…' : restart ? 'Save & restart' : modeOnSave === 'stop' ? 'Stop & save'
               : modeOnSave === 'php' ? 'Switch PHP' : fresh ? 'Add project' : 'Save changes'}
           </button>

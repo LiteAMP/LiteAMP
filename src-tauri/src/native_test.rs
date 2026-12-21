@@ -126,7 +126,23 @@ pub struct BrowserTiming {
 }
 
 #[tauri::command]
-pub async fn native_stage(stage: String, timing: Option<BrowserTiming>) -> Result<()> {
+pub async fn native_stage(
+    app: AppHandle,
+    stage: String,
+    timing: Option<BrowserTiming>,
+) -> Result<()> {
+    if stage == "quit-edited" {
+        // Exercise the native tray/OS quit path without saving the test draft.
+        if !app
+            .state::<super::Engine>()
+            .settings_edited
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err("Dashboard did not flag unsaved settings.".into());
+        }
+        super::request_quit(app);
+        return Ok(());
+    }
     if !matches!(
         stage.as_str(),
         "ready"

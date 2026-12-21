@@ -21,7 +21,7 @@ impl Manager {
         if !self
             .php_versions()
             .iter()
-            .any(|v| v.php == runtime.php && v.fpm == runtime.fpm)
+            .any(|v| v.matches(&runtime.php, &runtime.fpm))
         {
             return Err("This PHP installation is unavailable. Refresh the runtime list.".into());
         }

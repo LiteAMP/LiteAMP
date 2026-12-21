@@ -1,13 +1,26 @@
 //! Inventory for the project PHP picker. Never run a binary just to label it.
-use crate::{manager::known_version, Manager};
+use crate::{extensions::key, manager::known_version, Manager, PhpRuntime};
 use serde::Serialize;
 use std::path::Path;
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct PhpVersion {
     pub php: String,
     pub fpm: String,
     pub version: String,
+    // Extension profiles belong to the CLI. Project pins also distinguish
+    // genuinely different FPM binaries used with the same CLI.
+    pub profile_id: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<PhpRuntime>,
+}
+
+impl PhpVersion {
+    pub(crate) fn matches(&self, php: &str, fpm: &str) -> bool {
+        (self.php == php && self.fpm == fpm)
+            || self.aliases.iter().any(|r| r.php == php && r.fpm == fpm)
+    }
 }
 
 fn version_numbers(name: &str) -> Option<Vec<u32>> {
@@ -75,20 +88,32 @@ impl Manager {
     pub fn php_versions(&self) -> Vec<PhpVersion> {
         let mut versions: Vec<PhpVersion> = vec![];
         let mut add = |cli: &Path, fpm: &Path| {
-            if versions
-                .iter()
-                .any(|v| Path::new(&v.php) == cli && Path::new(&v.fpm) == fpm)
-                || !cli.is_absolute()
+            let php = cli.to_string_lossy();
+            let server = fpm.to_string_lossy();
+            if !cli.is_absolute()
+                || versions.iter().any(|v| v.matches(&php, &server))
                 || !cli.is_file()
                 || (cfg!(unix) && (!fpm.is_absolute() || !fpm.is_file()))
             {
                 return;
             }
-            let php = cli.to_string_lossy().into_owned();
+            let profile_id = key(&php);
+            let php = php.into_owned();
+            let fpm = server.into_owned();
+            if let Some(version) = versions.iter_mut().find(|v| {
+                v.profile_id == profile_id
+                    && (cfg!(windows) || v.fpm == fpm || key(&v.fpm) == key(&fpm))
+            }) {
+                // Keep the original pin addressable without changing project files.
+                version.aliases.push(PhpRuntime { php, fpm });
+                return;
+            }
             versions.push(PhpVersion {
                 version: php_version(&php),
                 php,
-                fpm: fpm.to_string_lossy().into_owned(),
+                fpm,
+                profile_id,
+                aliases: Vec::new(),
             });
         };
         let s = &self.cfg.settings;
@@ -188,6 +213,81 @@ mod tests {
         assert!(!found());
         fs::remove_file(dir.join("php7ts.dll")).unwrap();
         assert!(!found());
+    }
+
+    #[test]
+    fn aliases_resolve_to_one_extension_profile_and_keep_original_pins_usable() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut manager = Manager::open(root.to_path_buf()).unwrap();
+        let php = root.join("php.exe");
+        fs::write(&php, []).unwrap();
+        let alias = root.join(if cfg!(windows) {
+            "PHP.exe"
+        } else {
+            "linked-php"
+        });
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&php, &alias).unwrap();
+            let fpm = root.join("php-fpm");
+            fs::write(&fpm, []).unwrap();
+            manager.cfg.settings.fpm = fpm.to_string_lossy().into_owned();
+        }
+        #[cfg(windows)]
+        manager.cfg.settings.fpm.clear();
+        manager.cfg.settings.php = php.to_string_lossy().into_owned();
+        let pin = PhpRuntime {
+            php: alias.to_string_lossy().into_owned(),
+            fpm: manager.cfg.settings.fpm.clone(),
+        };
+        manager.cfg.projects[0].php_runtime = Some(pin.clone());
+        let builds = manager.php_versions();
+        let same: Vec<_> = builds
+            .iter()
+            .filter(|v| v.profile_id == key(&pin.php))
+            .collect();
+        assert_eq!(same.len(), 1);
+        assert!(same[0].matches(&pin.php, &pin.fpm));
+        assert!(same[0].matches(&manager.cfg.settings.php, &pin.fpm));
+        assert_eq!(same[0].aliases.as_slice(), std::slice::from_ref(&pin));
+        let json = serde_json::to_value(same[0]).unwrap();
+        assert_eq!(json["profileId"], key(&pin.php));
+        assert_eq!(json["aliases"][0]["php"], pin.php);
+
+        let other = root.join("second-php.exe");
+        fs::write(&other, []).unwrap();
+        manager.cfg.settings.php = other.to_string_lossy().into_owned();
+        let separate = manager.php_versions();
+        let distinct = separate
+            .iter()
+            .find(|v| v.php == manager.cfg.settings.php)
+            .unwrap();
+        assert_ne!(distinct.profile_id, same[0].profile_id);
+        assert!(!distinct.matches(&pin.php, &pin.fpm));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_with_distinct_fpm_installations_keeps_both_project_choices() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut manager = Manager::open(root.to_path_buf()).unwrap();
+        for name in ["php", "php-fpm-a", "php-fpm-b"] {
+            fs::write(root.join(name), []).unwrap();
+        }
+        let php = root.join("php").to_string_lossy().into_owned();
+        manager.cfg.settings.php = php.clone();
+        manager.cfg.settings.fpm = root.join("php-fpm-a").to_string_lossy().into_owned();
+        manager.cfg.projects[0].php_runtime = Some(PhpRuntime {
+            php: php.clone(),
+            fpm: root.join("php-fpm-b").to_string_lossy().into_owned(),
+        });
+        let versions = manager.php_versions();
+        let builds: Vec<_> = versions.iter().filter(|v| v.php == php).collect();
+        assert_eq!(builds.len(), 2);
+        assert_ne!(builds[0].fpm, builds[1].fpm);
+        assert_eq!(builds[0].profile_id, builds[1].profile_id);
     }
 
     #[test]

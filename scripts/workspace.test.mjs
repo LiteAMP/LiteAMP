@@ -16,6 +16,7 @@ import {
   projectRuntimeSummary,
   projectSaveMode,
   projectStatus,
+  serviceStatus,
   routingChanged,
   suggestedDatabasePorts,
   suggestedPorts,
@@ -49,6 +50,18 @@ function add(snapshot, id) {
   snapshot.projects.push(p)
   return p
 }
+
+test('a recovering database shows shutdown progress without suggesting a new port', () => {
+  const snapshot = workspace()
+  const project = add(snapshot, 'alpha')
+  const service = snapshot.services.find((s) => s.id === 'mysql')
+  Object.assign(service, { recovering: true, issue: 'Waiting for shutdown.' })
+  assert.equal(busyDatabase(project, snapshot), undefined)
+  assert.equal(serviceStatus(service, snapshot, null).label, 'Stopping')
+  assert.equal(projectStatus(project, snapshot, null).tone, 'busy')
+  Object.assign(service, { recovering: false, issue: null })
+  assert.equal(projectStatus(project, snapshot, null).label, 'Stopped')
+})
 
 test('Settings shows each project’s effective PHP and enabled database ports', () => {
   const snapshot = workspace()

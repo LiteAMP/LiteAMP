@@ -151,6 +151,13 @@
 .tray-service + .tray-service {
   border-top: 1px solid var(--line);
 }
+/* Keep both footer actions visible in the 380 × 560 Quick controls window. */
+#tray-panel:has(.quick-update) .tray-service {
+  min-height: 40px;
+}
+#tray-panel:has(.quick-update) .tray-list {
+  padding-top: 11px;
+}
 .tray-detail {
   flex: 1;
   justify-content: flex-start;

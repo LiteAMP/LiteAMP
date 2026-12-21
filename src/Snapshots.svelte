@@ -28,6 +28,7 @@
   let error = $state('')
   let loading = $state(false)
   let success = $state('')
+  let connectionWarning = $state('')
 
   function size(bytes: number) {
     if (bytes < 1000) return bytes + ' B'
@@ -55,7 +56,7 @@
     if (next === 'list' && error) void load()
     mode = next
     selected = backup
-    success = error = name = ''
+    success = connectionWarning = error = name = ''
   }
 
   async function apply() {
@@ -64,13 +65,17 @@
     busy = true
     error = ''
     try {
+      let warning = ''
       if (mode === 'create') await api.create(name.trim())
-      else if (selected && mode === 'restore') await api.restore(selected.id)
-      else if (selected && mode === 'remove') await api.remove(selected.id)
+      else if (selected && mode === 'restore') {
+        const result = await api.restore(selected.id)
+        if (result?.cmsWarning) warning = result.cmsWarning
+      } else if (selected && mode === 'remove') await api.remove(selected.id)
       const message = mode === 'restore' ? (database ? 'Database restored' : 'Site restored')
         : mode === 'create' ? 'Snapshot created' : 'Snapshot deleted'
       show('list')
       if (database) notify(message)
+      else if (warning) connectionWarning = warning
       else success = message
       await load()
     } catch (err) {
@@ -117,6 +122,12 @@
       </button>
     </div>
     {#if success}<div class="ok row" role="status"><Icon name="circle-check" size="sm" />{success}</div>{/if}
+    {#if connectionWarning}
+      <div class="alert row" role="alert">
+        <Icon name="triangle-alert" size="sm" />
+        <div class="grow break"><strong>Site restored.</strong> {connectionWarning}</div>
+      </div>
+    {/if}
     {#if loading}
       <p class="meta" role="status">Loading snapshots…</p>
     {:else if backups?.length}
@@ -170,6 +181,9 @@
           {database ? 'the ' + engine + ' database' : 'the document root and included databases'}
           for <strong>{project.name}</strong>.
           The site pauses during restore. Current service settings stay in place.
+          {#if !database && (project.template === 'joomla' || project.template === 'wordpress')}
+            Verified local connections will use the current database port.
+          {/if}
         {/if}
       </p>
     {/if}

@@ -10,7 +10,8 @@
     type Snapshot,
     type XdebugOptions,
   } from './api'
-  import { errorText } from './workspace'
+  import { errorText, phpBuild } from './workspace'
+  import { extensionChoices, preferredProfile } from './phpProfiles'
   import ExtensionList from './ExtensionList.svelte'
   import Xdebug from './Xdebug.svelte'
   import Icon from './Icon.svelte'
@@ -24,6 +25,8 @@
     debugEdits = $bindable(false),
     working = $bindable(false),
     runtimes,
+    editProject,
+    refresh,
   }: {
     snapshot: Snapshot
     active: boolean
@@ -33,6 +36,8 @@
     debugEdits?: boolean
     working?: boolean
     runtimes: () => void
+    editProject: () => void
+    refresh: () => Promise<void>
   } = $props()
 
   type Build = {
@@ -41,10 +46,6 @@
     enabled: string[]
     options: XdebugOptions
   }
-  function keyOf(runtime: PhpRuntime) {
-    return JSON.stringify([runtime.php, runtime.fpm])
-  }
-
   function runtimeOf({ php, fpm }: PhpVersion): PhpRuntime {
     return { php, fpm }
   }
@@ -73,9 +74,11 @@
   let note = $state('')
   const busy = $derived(disabled || !!action)
   const versions = $derived(snapshot.phpVersions)
-  const defaultKey = $derived(keyOf(snapshot.settings))
+  const defaultKey = $derived(phpBuild(snapshot.settings, snapshot)?.profileId)
   const selectedId = $derived(snapshot.selected)
-  const projectKey = $derived(keyOf(snapshot.projects.find((p) => p.id === selectedId)?.phpRuntime ?? snapshot.settings))
+  const pin = $derived(snapshot.projects.find((p) => p.id === selectedId)?.phpRuntime)
+  const runtime = $derived(pin ?? snapshot.settings)
+  const projectKey = $derived(preferredProfile(runtime, phpBuild(runtime, snapshot), versions))
   // Follow the new project's PHP, keeping pending edits attached to their original builds.
   $effect.pre(() => {
     selectedId
@@ -84,21 +87,13 @@
   })
   const pending = $derived(Object.keys(drafts).filter((key) => changes(drafts[key])))
   // Keep an edited build reachable even if the user changes the default PHP path.
-  const choices = $derived([
-    ...versions,
-    ...pending.filter((id) => !versions.some((v) => keyOf(v) === id)).map((id) => drafts[id].runtime),
-  ])
-  const current = $derived(
-    choices.find((v) => keyOf(v) === chosen) ??
-    choices.find((v) => keyOf(v) === projectKey) ??
-    choices.find((v) => keyOf(v) === defaultKey) ??
-    choices[0],
-  )
-  const key = $derived(current ? keyOf(current) : '')
+  const choices = $derived(extensionChoices(versions, pending.map((id) => drafts[id].runtime)))
+  const current = $derived(choices.find((v) => v.profileId === (chosen || projectKey)))
+  const key = $derived(current?.profileId ?? '')
   const build = $derived(drafts[key])
   const info = $derived(build?.saved)
   const count = $derived(build ? changes(build) : 0)
-  const missing = $derived(!versions.some((v) => keyOf(v) === key))
+  const missing = $derived(!versions.some((v) => v.profileId === key))
   const openSites = $derived(info?.runningSites ?? [])
   const portInvalid = $derived(build &&
     (!Number.isInteger(build.options.port) || build.options.port < 1024 || build.options.port > 65535))
@@ -111,11 +106,11 @@
   })
 
   function label(version: PhpVersion) {
-    const id = keyOf(version)
+    const id = version.profileId
     const actual = drafts[id]?.saved.version ?? version.version
     const base = actual === '—' ? 'PHP' : 'PHP ' + actual
-    const duplicate = choices.some((v) => keyOf(v) !== id && v.version === version.version)
-    const path = duplicate || actual === '—' ? ' · ' + (version.fpm || version.php) : ''
+    const duplicate = choices.some((v) => v.profileId !== id && v.version === version.version)
+    const path = duplicate || actual === '—' ? ' · ' + version.php : ''
     return base + (id === defaultKey ? ' · Default' : '') + path + (pending.includes(id) ? ' · Edited' : '')
   }
 
@@ -127,13 +122,14 @@
   // Only inspect PHP when this pane is explicitly opened. Track running sites
   // so the restart notice follows project changes made from the tray.
   const sitesKey = $derived(JSON.stringify([
-    snapshot.projects.map((p) => [p.name, keyOf(p.phpRuntime ?? snapshot.settings)]),
+    snapshot.settings.php, snapshot.settings.fpm,
+    snapshot.projects.map((p) => [p.name, p.phpRuntime?.php, p.phpRuntime?.fpm]),
     snapshot.runningProjects.filter((p) => p.web).map((p) => p.id),
   ]))
   $effect(() => {
     // A save also toggles the app's busy state. Reacting to that event
     // would erase validation errors and immediately re-probe PHP.
-    if (!active || !key) return
+    if (!active || !key || missing) return
     sitesKey
     untrack(() => { if (!action) void load() })
   })
@@ -144,9 +140,19 @@
     if (active && key && key !== id) void load()
   }
 
+  async function rescan() {
+    action = 'load'
+    try {
+      await refresh()
+    } finally {
+      // A restored build can have the same profile ID as a pending draft.
+      finish('')
+    }
+  }
+
   async function load() {
     error = note = ''
-    if (action || missing) return
+    if (action || !current || missing) return
     const id = key
     const runtime = current
     action = 'load'
@@ -167,7 +173,7 @@
   }
 
   async function install() {
-    if (busy || !info?.xdebugAvailable) return
+    if (busy || !current || missing || !info?.xdebugAvailable) return
     action = 'install'
     const id = key
     const target = build
@@ -185,7 +191,7 @@
   }
 
   async function apply() {
-    if (busy || !count || portInvalid || missing) return
+    if (busy || !current || !count || portInvalid || missing) return
     error = note = ''
     action = 'save'
     const runtime = current
@@ -202,12 +208,14 @@
   }
 
   function revert() {
+    if (!current) return
     drafts[key] = draft(current, info)
+    if (missing) chosen = ''
     error = note = ''
   }
 </script>
 
-{#if !current}
+{#if !choices.length && !pin}
   <section class="panel blank">
     <Icon name="package" size="lg" />
     <h3>Set up PHP first</h3>
@@ -220,22 +228,41 @@
     <div class="row picker-row">
       <select
         aria-label="PHP version"
-        title={current.php}
+        title={current?.php ?? (chosen || runtime.php)}
         value={key}
         onchange={(e) => choose(e.currentTarget.value)}
-        disabled={busy}
+        disabled={busy || !choices.length}
       >
+        {#if !current}
+          <option value="" disabled>Choose a PHP build</option>
+        {/if}
         {#each choices as item}
-          <option value={keyOf(item)}>{label(item)}</option>
+          <option value={item.profileId}>{label(item)}</option>
         {/each}
       </select>
-      <button class="icon-btn" aria-label="Refresh PHP extensions" title="Refresh PHP extensions"
-        disabled={busy || !!count || missing} onclick={load}>
-        <Icon name="refresh-cw" size="sm" />
-      </button>
+      {#if missing}
+        <button class="btn" disabled={busy} onclick={rescan}>
+          <Icon name="refresh-cw" size="sm" />{action === 'load' ? 'Checking…' : 'Check again'}
+        </button>
+      {:else}
+        <button class="icon-btn" aria-label="Refresh PHP extensions" title="Refresh PHP extensions"
+          disabled={busy || !!count} onclick={load}>
+          <Icon name="refresh-cw" size="sm" />
+        </button>
+      {/if}
     </div>
   </div>
-  {#if missing}
+  {#if !current}
+    <section class="panel blank" role="status">
+      <Icon name="circle-alert" size="lg" />
+      <h3>{chosen ? 'Selected PHP' : pin ? 'Project PHP' : 'Default PHP'} is unavailable</h3>
+      <p class="break">{chosen || [runtime.php, runtime.fpm].filter(Boolean).join(' · ')}</p>
+      <p>Restore the missing build or update its path.{choices.length ? ' To edit another build, select it above.' : ''}</p>
+      <button class="btn" onclick={pin && !chosen ? editProject : runtimes} disabled={busy}>
+        {pin && !chosen ? 'Change project PHP' : 'Open runtimes'}
+      </button>
+    </section>
+  {:else if missing}
     <div class="alert">This build is no longer available. Restore the runtime or revert its pending edits.</div>
   {:else if action === 'load'}
     <div class="panel blank" role="status">Checking PHP extensions…</div>
@@ -265,7 +292,7 @@
       {/if}
     {/key}
   {/if}
-  {#if error && !count}
+  {#if current && error && !count}
     <div role="alert" class="alert break">
       <span class="grow">{error}</span>
       {#if !info}<button class="btn" onclick={load} disabled={busy}>Retry</button>{/if}
@@ -308,7 +335,8 @@
 <style>
   .build-title { margin-bottom: 8px; }
   .picker-row { max-width: 100%; min-width: 0; gap: 4px; }
-  .picker-row select { max-width: 300px; min-height: 36px; padding-block: 6px; font-size: 0.89rem; font-weight: 540; }
+  .picker-row select { min-width: 0; max-width: 300px; min-height: 36px; padding-block: 6px; font-size: 0.89rem; font-weight: 540; }
+  .picker-row .btn { flex: none; }
   .scope, .notice { display: flex; align-items: center; gap: 8px; margin-bottom: 16px; }
   .scope span + span { white-space: nowrap; }
   .scope span + span::before { content: '·'; margin-right: 8px; }

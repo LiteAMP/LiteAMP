@@ -15,6 +15,7 @@
   let {
     running,
     disabled,
+    savedPaths,
     changed,
     installing,
     install,
@@ -24,6 +25,7 @@
   }: {
     running: boolean
     disabled: boolean
+    savedPaths: string
     changed: boolean
     installing?: ServiceId
     install: (id: ServiceId, version?: string) => Promise<void>
@@ -61,13 +63,24 @@
     return decimal.format(bytes / 1e6) + ' MB'
   }
 
+  // Only saved paths affect the cards. An install can also add a side-by-side
+  // build without changing the default, so refresh once it finishes as well.
+  $effect(() => {
+    savedPaths
+    if (!installing) void load()
+  })
+
+  let request = 0
   async function load(check = false) {
+    const id = ++request
     loading = true
     checking = check
     retryCheck = check
     feedback = error = ''
     try {
-      packages = await runtimePackages(check)
+      const result = await runtimePackages(check)
+      if (id !== request) return
+      packages = result
       if (check && !failures.length) {
         const current =
           packages.some((pkg) => !!pkg.installed) &&
@@ -84,10 +97,12 @@
             : 'Update check complete.'
       }
     } catch (err) {
+      if (id !== request) return
+      if (!check) packages = []
       error =
         (check ? 'Could not check for updates. ' : 'Could not load the runtime list. ') + errorText(err)
     } finally {
-      loading = checking = false
+      if (id === request) loading = checking = false
     }
   }
 
@@ -99,7 +114,6 @@
     }).catch((err) => {
       listenerError = 'Live progress unavailable. ' + errorText(err)
     })
-    void load()
     return () => {
       mounted = false
       subscription.then((unlisten) => unlisten?.())
@@ -125,8 +139,6 @@
     addingVersion = version
     try {
       await install(id, version)
-      // Refresh the inventory even when a side-by-side install leaves the default unchanged.
-      if (mounted) await load()
     } finally {
       addingVersion = undefined
     }

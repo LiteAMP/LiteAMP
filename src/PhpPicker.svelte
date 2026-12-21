@@ -1,7 +1,7 @@
 <script lang="ts">
   import { chooseBinary, type PhpRuntime, type PhpVersion, type Project, type Snapshot } from './api'
   import { phpCompatibility, phpRange, type TemplateRelease } from './templateVersions'
-  import { errorText } from './workspace'
+  import { errorText, phpBuild } from './workspace'
   import Icon from './Icon.svelte'
 
   let {
@@ -31,9 +31,8 @@
   let failure = $state('')
 
   function indexOf(runtime: PhpRuntime) {
-    return snapshot.phpVersions.findIndex(
-      (item) => item.php === runtime.php && (windows || item.fpm === runtime.fpm),
-    )
+    const build = phpBuild(runtime, snapshot)
+    return build ? snapshot.phpVersions.indexOf(build) : -1
   }
 
   const legacy = (version: string) => /^[57]\./.test(version)

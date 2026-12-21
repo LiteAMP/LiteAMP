@@ -4,7 +4,7 @@ import { listen } from '@tauri-apps/api/event'
 export type ServiceId = 'apache' | 'php' | 'mysql' | 'postgresql'
 export type TemplateId = 'wordpress' | 'joomla' | 'php'
 export type PhpRuntime = { php: string; fpm: string }
-export type PhpVersion = PhpRuntime & { version: string }
+export type PhpVersion = PhpRuntime & { version: string; profileId: string; aliases?: PhpRuntime[] }
 export type XdebugOptions = {
   enabled: boolean
   port: number
@@ -160,6 +160,7 @@ export const openRepository = () => invoke<void>('open_repository')
 export const revealLog = (id: ServiceId) => invoke<void>('reveal_log', { id })
 export type Service = {
   id: ServiceId
+  recovering?: boolean
   version: string
   running: boolean
   missing: boolean
@@ -167,6 +168,7 @@ export type Service = {
   issue: string | null
 }
 export type Snapshot = {
+  cmsWarning?: string
   mysqlInitialized?: boolean
   discoveryRoot: string
   runningProjects: RunningProject[]
@@ -194,7 +196,7 @@ export type Credentials = {
   port: number
   host: string
 }
-type Destination = 'overview' | 'logs' | 'settings' | 'mail' | SettingsSection
+type Destination = 'overview' | 'logs' | 'settings' | 'mail' | 'about' | SettingsSection
 export type Notice = 'changed' | 'close' | 'busy' | Destination
 export type RuntimePackage = {
   mariadb?: boolean
@@ -220,7 +222,9 @@ export const subscribeDownload = (callback: (event: DownloadProgress) => void) =
 export const cancelInstall = () => invoke<void>('cancel_install')
 
 export const snapshot = () => invoke<Snapshot>('snapshot')
-export const saveProject = (project: Project) => invoke<Snapshot>('save_project', { project })
+export const projectOptions = (id: string, root: string) =>
+  invoke<[Project | null, boolean]>('project_options', { id, root })
+export const saveProject = (project: Project, stop = false) => invoke<Snapshot>('save_project', { project, stop })
 export const saveProjectPorts = (project: Project) => invoke<Snapshot>('save_project_ports', { project })
 export const syncCmsPort = (projectId: string) => invoke<Snapshot>('sync_cms_port', { projectId })
 export type Discovery = {
@@ -232,7 +236,7 @@ export const discoverProjects = () => invoke<Discovery>('discover_projects')
 export const chooseDiscoveryRoot = () => invoke<Discovery | null>('choose_discovery_root')
 export const disableDiscovery = () => invoke<Snapshot>('disable_discovery')
 export const importProjects = (projects: Project[]) => invoke<Snapshot>('import_projects', { projects })
-export const removeProject = (id: string) => invoke<Snapshot>('remove_project', { id })
+export const removeProject = (id: string, stop: boolean) => invoke<Snapshot>('remove_project', { id, stop })
 export const selectProject = (id: string) => invoke<Snapshot>('select_project', { id })
 export const saveSettings = (settings: Settings) => invoke<Snapshot>('save_settings', { settings })
 export const control = (action: 'start' | 'stop' | 'restart', service?: ServiceId, port?: number, projectId?: string) =>
@@ -294,13 +298,14 @@ export const subscribeComposer = (callback: (event: ComposerEvent) => void) =>
 export const credentials = (id: ServiceId) => invoke<Credentials>('credentials', { id })
 export const hideWindow = () => invoke<void>('hide_window')
 export const quit = () => invoke<void>('quit')
+export const setSettingsEdited = (edited: boolean) => invoke<void>('set_settings_edited', { edited })
 export const exportLogs = (text: string) => invoke<void>('export_logs', { text })
 export const openTray = () => invoke<void>('open_tray')
 export const showDashboard = (page: Destination) => invoke<void>('show_dashboard', { page })
 export function subscribe(callback: (event: Notice) => void) {
   // The very first tray action can create the dashboard. Its destination
   // travels with the URL because the event listener doesn't exist yet.
-  const destinations: Destination[] = ['logs', 'settings', 'mail', 'general', 'runtimes', 'web', 'apache', 'php', 'mysql', 'postgresql']
+  const destinations: Destination[] = ['logs', 'settings', 'mail', 'about', 'general', 'runtimes', 'web', 'apache', 'php', 'mysql', 'postgresql']
   const initial = destinations.find(page => location.hash === '#' + page)
   if (initial) callback(initial)
   return listen<Notice>('liteamp', (event) => callback(event.payload))

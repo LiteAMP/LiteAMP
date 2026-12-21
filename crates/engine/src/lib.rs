@@ -1,3 +1,4 @@
+mod child_group;
 pub mod composer;
 mod composer_dist;
 mod composer_process;

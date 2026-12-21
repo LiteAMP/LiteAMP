@@ -1,6 +1,8 @@
 use super::*;
 use tempfile::TempDir;
 
+mod recovery;
+
 fn project() -> (TempDir, Manager, PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
     let mut w = Manager::open(tmp.path().join("private")).unwrap();
@@ -320,6 +322,12 @@ fn two_database_clone_restore_and_rollback() {
         w.db_query(db, "INSERT INTO numbers VALUES (1)").unwrap();
     }
     w.stop_all().unwrap();
+    w.remove(p.id.clone()).unwrap();
+    let (saved, initialized) = w.project_options("", &p.root).unwrap();
+    assert!(initialized);
+    assert_eq!(saved.as_ref(), Some(&p));
+    w.save_project(saved.unwrap()).unwrap();
+    assert_eq!(w.cfg.current(), &p);
     p.postgresql = false;
     w.save_project(p.clone()).unwrap();
     w.site_snapshot("Both").unwrap();

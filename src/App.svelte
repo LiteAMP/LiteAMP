@@ -88,6 +88,13 @@
   let section = $state<SettingsSection>('general')
   let phpTab = $state<'settings' | 'extensions' | 'xdebug'>('settings')
   let settingsEdited = $state(false)
+  // Only transitions matter. Quick controls never owns settings drafts.
+  let reportedEdits = false
+  $effect(() => {
+    if (!desktop || tray || settingsEdited === reportedEdits) return
+    reportedEdits = settingsEdited
+    void api.setSettingsEdited(reportedEdits).catch((err) => (error = errorText(err)))
+  })
   let reviewWeb = $state(false)
   let mobileNav = $state(false)
   let rememberTray = $state(false)
@@ -99,6 +106,8 @@
   let noticeTimer: ReturnType<typeof setTimeout>
   let refreshId = 0
   let startupSeconds = $state(0)
+  // A tray request can open About synchronously during the first subscription.
+  let aboutModule = $state.raw<Promise<typeof import('./About.svelte')>>()
   // Subscribe before the first read so changes during startup can supersede it.
   // Overlap native work with reading the theme and mounting the interface.
   const subscription = desktop ? api.subscribe(receive).catch((err) => {
@@ -109,11 +118,10 @@
   let theme = $state<Theme>(readTheme())
   let systemDark = $state(appearance.matches)
   const dark = $derived(theme === 'system' ? systemDark : theme === 'dark')
-  let aboutModule = $state.raw<Promise<typeof import('./About.svelte')>>()
-  const scheduleUpdates = $derived(!tray && !!workspace && !aboutModule)
+  const scheduleUpdates = $derived(!!workspace && !aboutModule)
   $effect(() => {
     if (!scheduleUpdates) return
-    // The daily check must also start when the dashboard stays hidden in the tray.
+    // Neither the dashboard nor Quick controls needs to open the other window to check.
     const timer = setTimeout(loadAbout, 1000)
     return () => clearTimeout(timer)
   })
@@ -226,6 +234,15 @@
         dismiss()
       const firstDashboard = !tray && !workspace
       if (firstDashboard && snapshot.launchError) error = snapshot.launchError
+      if (workspace?.selected === snapshot.selected && workspace.services.some((s) => s.recovering)
+          && !snapshot.services.some((s) => s.recovering)) {
+        notify('Database shutdown complete. You can retry now.')
+      }
+      // The live service status already shows the wait. Keep the original
+      // startup error without leaving stale recovery instructions on screen.
+      for (const service of snapshot.services) {
+        if (service.recovering && service.issue) error = error.replace(service.issue, '').trim()
+      }
       workspace = snapshot
       if (firstDashboard) {
         await tick()
@@ -248,6 +265,10 @@
         break
       case 'close':
         closeWindow()
+        break
+      case 'about':
+        // Do not replace an open editor when switching back from Quick controls.
+        if (!tray && !view) show({ kind: 'about' })
         break
       case 'logs':
         if (!tray) go('Logs')
@@ -449,21 +470,19 @@
     )
   }
 
-  function saveProject(project: Project, mode: ProjectSaveMode) {
+  function saveProject(project: Project, mode: ProjectSaveMode, archivedId?: string) {
     const portsOnly = mode === 'ports' || mode === 'restartPorts'
     void update(
       'Saving',
-      async () => {
-        if (portsOnly) return api.saveProjectPorts(project)
-        if (mode === 'stop') await api.control('stop', undefined, undefined, project.id)
-        return api.saveProject(project)
-      },
+      () => portsOnly ? api.saveProjectPorts(project) :
+        api.saveProject(archivedId ? { ...project, id: archivedId } : project, mode === 'stop'),
       () => {
         dismiss()
         if (!portsOnly && workspace?.webSetup && (!project.id || workspace.selected === project.id) && !tray) {
           go('Settings', 'web')
         } else if (!project.id && !tray) go('Overview')
-        notify(portsOnly ? 'Database ports saved' : project.id ? 'Project updated' : 'Project added')
+        if (workspace?.cmsWarning) error = workspace.cmsWarning
+        else notify(portsOnly ? 'Database ports saved' : project.id ? 'Project updated' : 'Project added')
       },
     )
   }
@@ -482,12 +501,7 @@
   function remove(project: Project) {
     void update(
       'Removing',
-      async () => {
-        if (workspace && activeServices(project, workspace)) {
-          await api.control('stop', undefined, undefined, project.id)
-        }
-        return api.removeProject(project.id)
-      },
+      () => api.removeProject(project.id, !!workspace && !!activeServices(project, workspace)),
       () => {
         dismiss()
         notify('Project removed from LiteAMP')
@@ -679,7 +693,7 @@
 {#snippet problem()}
   {#if error && !view}
     {@const blocked = workspace?.services.find((s) =>
-      (s.id === 'mysql' || s.id === 'postgresql') && s.issue && !s.missing &&
+      (s.id === 'mysql' || s.id === 'postgresql') && s.issue && !s.missing && !s.recovering &&
       !s.running && s.port && error.includes(String(s.port)))?.id}
     <div class="alert" role="alert">
       <Icon name="triangle-alert" size="lg" />
@@ -725,6 +739,37 @@
 {#if workspace && current}
   {@const data = workspace}
   {@const project = current}
+  {#snippet appUpdates()}
+    {#if aboutModule}
+      {#await aboutModule}
+        {#if view?.kind === 'about'}
+          <Modal title="About LiteAMP" {dismiss}><p role="status">Opening About LiteAMP…</p></Modal>
+        {/if}
+      {:then { default: About }}
+        <About
+          open={view?.kind === 'about'}
+          {dismiss}
+          {refresh}
+          {disabled}
+          {settingsEdited}
+          {composerBusy}
+          {running}
+          {tray}
+          review={() => tray ? void request(() => api.showDashboard('about')) : show({ kind: 'about' })}
+          platform={data.platform}
+          bind:available={updateAvailable}
+          bind:updating={updatingApp}
+        />
+      {:catch err}
+        {#if view?.kind === 'about'}
+          <Modal title="About LiteAMP" {dismiss}>
+            <p class="break" role="alert">{errorText(err)}</p>
+            <button class="btn" onclick={() => (aboutModule = import('./About.svelte'))}>Retry</button>
+          </Modal>
+        {/if}
+      {/await}
+    {/if}
+  {/snippet}
   {#if tray}
     <section class="in-tray" id="tray-panel" aria-label="LiteAMP quick controls">
       <div class="tray-heading between">
@@ -763,6 +808,7 @@
           >
         </div>
       </div>
+      {@render appUpdates()}
       {@render problem()}
       {@render controls(data, project)}
       <div class="tray-footer between">
@@ -887,6 +933,7 @@
           </button>
         </div>
       </header>
+      {@render appUpdates()}
       {@render problem()}
       {#if waitingForDatabase && startupSeconds >= 8}
         <p class="meta">Starting services · {startupSeconds}s elapsed. Database recovery after an unexpected shutdown can take a couple of minutes.</p>
@@ -1320,33 +1367,6 @@
       </Modal>
     {/if}
   </div>
-  {#if !tray && aboutModule}
-    {#await aboutModule}
-      {#if view?.kind === 'about'}
-        <Modal title="About LiteAMP" {dismiss}><p role="status">Opening About LiteAMP…</p></Modal>
-      {/if}
-    {:then { default: About }}
-      <About
-        open={view?.kind === 'about'}
-        {dismiss}
-        {refresh}
-        {disabled}
-        {settingsEdited}
-        {composerBusy}
-        {running}
-        platform={data.platform}
-        bind:available={updateAvailable}
-        bind:updating={updatingApp}
-      />
-    {:catch err}
-      {#if view?.kind === 'about'}
-        <Modal title="About LiteAMP" {dismiss}>
-          <p class="break" role="alert">{errorText(err)}</p>
-          <button class="btn" onclick={() => (aboutModule = import('./About.svelte'))}>Retry</button>
-        </Modal>
-      {/if}
-    {/await}
-  {/if}
 {:else}
   <div class="blank startup">
     <img src="/assets/mark.svg" width="45" height="45" alt="" />

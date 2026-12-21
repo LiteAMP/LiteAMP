@@ -140,7 +140,7 @@ Start the project, open **Databases** and select **Connection** for a running en
 
 Each project has its own data directory and credentials for each engine. Credentials live in the OS credential store. On Linux, unlock a Secret Service provider before starting a database. Keep copied passwords out of source control.
 
-**Remove** takes the project out of the list and keeps its files and data. Adding the same folder again restores its project identity. Export the database before moving workspaces or changing runtime versions.
+**Remove** takes the project out of the list and keeps its files and data. Add the same folder again to reconnect it to its databases. Review the saved PHP version, database services and ports before adding it. Projects following the workspace default use the current port. LiteAMP also updates verified local Joomla and WordPress connections. Export the database before moving workspaces or changing runtime versions.
 
 ### Change a database port
 
@@ -172,7 +172,7 @@ In **Overview** or **Projects**, choose the history icon labeled **Snapshots and
 Choose **Snapshots** to create a recovery point for this project. Choose **Clone site** to create a separate, runnable project.
 
 1. Choose **Snapshots → New snapshot**, enter a name and save. LiteAMP captures the configured document root, including hidden files and uploads, plus every initialized LiteAMP database for this site. It can start a stopped database temporarily. Other projects keep running.
-2. Before restoring, save work in your editor and pause external writes. Check the file count and database names. Restore replaces the document root and the databases listed in that snapshot. Service settings stay as they are. If you changed ports, check the restored CMS configuration.
+2. Before restoring, save work in your editor and pause external writes. Check the file count and database names. Restore replaces the document root and the databases listed in that snapshot. Service settings stay as they are. LiteAMP updates verified local Joomla and WordPress connections in the restored copy to use the project's current port. Check custom and imported configurations against **Databases → Connection**.
 3. Choose **Restore** and confirm. LiteAMP checks the files and SQL dumps and saves **Before site restore** first. You can restore that safety copy to undo the change.
 
 ![Full-site snapshot history with file counts and database names](screenshots/site-snapshots.png)
@@ -292,7 +292,9 @@ Changes in **Settings → General** save immediately, even with services running
 
 Starting services, starting hidden and closing to the tray are independent and default to off. You can also check **Always close to the system tray without asking** in the close prompt and choose **Save & hide**. Without this preference or a working tray, closing a running project asks for confirmation.
 
-Choose **Dashboard** from the tray menu or launch LiteAMP again to return to the workspace without restarting services. Daily update checks begin when the dashboard first opens. Use **Stop & Quit** to stop managed processes and exit.
+Choose **Dashboard** from the tray menu or launch LiteAMP again to return to the workspace without restarting services. Daily update checks begin when the dashboard or Quick controls first opens. **Stop & Quit** brings you back to the dashboard if you have unsaved settings. Choose **Review settings** to keep editing or **Discard & quit** to stop services and exit.
+
+After an interrupted shutdown, a database can take time to recover. If LiteAMP is waiting for a database to shut down safely, leave it open. You can hide it in the tray. Wait for the shutdown to finish before retrying the project, quitting or installing an update.
 
 ## Runtime settings
 
@@ -323,7 +325,8 @@ Choose **Project log** in a service's settings to find the active project's log.
 Suppose your Joomla site needs SOAP on PHP 8.5 and your shop uses PHP 8.6. Open **Settings → PHP → Extensions**, select the 8.5 build and turn on `soap`. Check the list of affected sites, then choose **Apply & restart**. The shop and your databases stay online. With no sites running, choose **Apply changes**.
 
 - **Find a module.** Search by name or filter the list. Built-in modules always stay on. **Restore defaults** stages the original optional module selection for this build. **Revert** discards this build's pending edits, including Xdebug. OPcache stays under **PHP → Settings** for the whole workspace.
-- **Check the scope.** Projects using the same PHP executable share its settings. A separate installation has its own choices, even at the same version. Check them after moving to a new build. You can switch versions while editing and apply each separately.
+- **Check the scope.** Projects using the same PHP executable share its settings and pending edits, even if they use different paths to the same file. A separate installation has its own choices, even at the same version. You can switch versions while editing and apply each separately.
+- **Recover a missing build.** If the project’s PHP executable is missing, restore the file and choose **Check again**, or select a different build explicitly. Review the path before applying extension or Xdebug changes.
 - **Add a missing module.** Install it for the selected PHP build, then refresh the list. On Windows, look in the build's `ext` folder for a compatible `php_*.dll`. On macOS or Linux, use your package manager and match the CLI and PHP-FPM versions. Only load native modules you trust.
 
 LiteAMP tests the selection with PHP before restarting affected web servers. If a restart fails it tries to restore the previous configuration. Keep the [modules required by your CMS](#create-a-project-from-a-template) enabled. PHP can start successfully even when an application dependency is missing.
@@ -344,7 +347,11 @@ Turn off **Step debugging** and apply to unload Xdebug for that build. The downl
 
 Open **About LiteAMP**. If your build has no **Check for updates** button, [install the latest version manually](#install-liteamp).
 
-LiteAMP checks GitHub once a day by default. A badge beside **About LiteAMP** indicates an available update. To check on demand, open **About LiteAMP → Check for updates**. You can turn off **Check GitHub daily for LiteAMP updates** there. Beta builds from 1.0.0-beta.4 can receive release candidates as well as newer betas and stable releases. Release candidates receive newer candidates and stable releases. Stable builds receive stable releases only. Drafts and unpublished tags stay hidden.
+LiteAMP checks GitHub daily by default once you open the dashboard or Quick controls. When a new version is available, a banner shows the version and download size. Select **Review update** or the update notice in Quick controls to open **About LiteAMP**. You decide when to download and restart.
+
+Choose **Remind me tomorrow** to hide the notice on both windows for 24 hours. The badge beside **About LiteAMP** stays visible. A newer release gets its own notice. To check manually or turn off **Check GitHub daily for LiteAMP updates**, open **About LiteAMP**. If an automatic check fails, LiteAMP retries in an hour.
+
+Beta builds from 1.0.0-beta.4 can receive release candidates as well as newer betas and stable releases. Release candidates receive newer candidates and stable releases. Stable builds receive stable releases only. Drafts and unpublished tags stay hidden.
 
 If you use beta.2 or beta.3, install beta.4 when it becomes available, restart LiteAMP, then check again for the first release candidate. You can also install a published RC manually. Back up projects and databases before upgrading.
 

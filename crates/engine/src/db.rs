@@ -4,7 +4,7 @@
 use crate::database_options::{MysqlOptions, PostgresOptions};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Write},
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -14,6 +14,7 @@ use std::{
 
 mod startup;
 pub(crate) use startup::wait_for_port;
+const INIT_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Engine {
@@ -44,6 +45,7 @@ pub struct DbServer {
     mariadb: bool,
     data: PathBuf,
     control: Option<PathBuf>,
+    shutdown_sent: bool,
     // Kept across both initialization and normal operation.
     lock: Option<File>,
 }
@@ -173,12 +175,21 @@ impl DbConfig<'_> {
         if self.engine == Engine::MySql {
             cmd.arg("--no-defaults");
         }
-        let output = cmd
-            .arg("--version")
-            .stdout(Stdio::piped())
-            .output()
+        // A server's --version response is one short line. Close the parent
+        // writer before reading and bound a helper that never returns.
+        let (reader, writer) = io::pipe().map_err(io_error)?;
+        startup::helper(
+            cmd.arg("--version").stdout(writer),
+            "Database version check",
+            Duration::from_secs(10),
+        )?;
+        drop(cmd);
+        let mut output = Vec::new();
+        reader
+            .take(4096)
+            .read_to_end(&mut output)
             .map_err(io_error)?;
-        let text = String::from_utf8_lossy(&output.stdout);
+        let text = String::from_utf8_lossy(&output);
         let version = match self.engine {
             Engine::MySql => text
                 .split_once("Ver ")
@@ -323,22 +334,17 @@ impl DbConfig<'_> {
                 "--skip-test-db",
             ])
             .arg(format!("--basedir={}", self.mysql_base()?.display()));
-        let status = install
-            .arg(format!("--datadir={}", data.display()))
-            .status()
-            .map_err(io_error)?;
+        let status = startup::helper(
+            install.arg(format!("--datadir={}", data.display())),
+            "MariaDB initialization",
+            INIT_TIMEOUT,
+        )?;
         if !status.success() {
             return Ok(status);
         }
         // Revoke anonymous and network root accounts, set a private root
         // password and grant project privileges before opening any listener.
         // Bootstrap errors discard staging and are never logged with the SQL.
-        let mut bootstrap = self
-            .mysql_command(data, MysqlOptions::default())?
-            .args(["--bootstrap", "--skip-networking"])
-            .stdin(Stdio::piped())
-            .spawn()
-            .map_err(io_error)?;
         let sql = format!(
             "DELETE FROM mysql.global_priv WHERE User = '' OR (User='root' AND Host <> 'localhost');\n\
              DELETE FROM mysql.db WHERE User = '';\n\
@@ -346,10 +352,18 @@ impl DbConfig<'_> {
              FLUSH PRIVILEGES;\n{}",
             self.mysql_setup()
         );
-        let sent = bootstrap.stdin.take().unwrap().write_all(sql.as_bytes());
-        let status = bootstrap.wait().map_err(io_error)?;
-        sent.map_err(io_error)?;
-        Ok(status)
+        // The fixed SQL and validated identifiers/secrets fit in the pipe
+        // before launch. No credentials go to disk or process arguments.
+        let (reader, mut writer) = io::pipe().map_err(io_error)?;
+        writer.write_all(sql.as_bytes()).map_err(io_error)?;
+        drop(writer);
+        startup::helper(
+            self.mysql_command(data, MysqlOptions::default())?
+                .args(["--bootstrap", "--skip-networking"])
+                .stdin(reader),
+            "MariaDB account setup",
+            INIT_TIMEOUT,
+        )
     }
 
     fn init(&self, data: &Path, version: &str) -> Result<(), String> {
@@ -368,32 +382,37 @@ impl DbConfig<'_> {
             .tempdir_in(self.work)
             .map_err(io_error)?;
         let status = match self.engine {
-            Engine::MySql if self.mariadb => Ok(self.init_mariadb(staging.path())?),
+            Engine::MySql if self.mariadb => self.init_mariadb(staging.path())?,
             Engine::MySql => {
                 // --initialize generates an expired random root password. Do not
                 // forward the initialization output, which contains that secret.
-                self.mysql_command(staging.path(), MysqlOptions::default())?
-                    .arg("--initialize")
-                    .status()
+                startup::helper(
+                    self.mysql_command(staging.path(), MysqlOptions::default())?
+                        .arg("--initialize"),
+                    "MySQL initialization",
+                    INIT_TIMEOUT,
+                )?
             }
             Engine::Postgres => {
                 let secret = private_file(self.work, self.admin_password)?;
-                command(&sibling(self.binary, "initdb")?, self.work)
-                    .arg("-D")
-                    .arg(staging.path())
-                    .arg("--pwfile")
-                    .arg(secret.path())
-                    .args([
-                        "--username=liteamp_admin",
-                        "--encoding=UTF8",
-                        "--locale=C",
-                        "--auth-host=scram-sha-256",
-                        "--auth-local=scram-sha-256",
-                    ])
-                    .status()
+                startup::helper(
+                    command(&sibling(self.binary, "initdb")?, self.work)
+                        .arg("-D")
+                        .arg(staging.path())
+                        .arg("--pwfile")
+                        .arg(secret.path())
+                        .args([
+                            "--username=liteamp_admin",
+                            "--encoding=UTF8",
+                            "--locale=C",
+                            "--auth-host=scram-sha-256",
+                            "--auth-local=scram-sha-256",
+                        ]),
+                    "PostgreSQL initialization",
+                    INIT_TIMEOUT,
+                )?
             }
-        }
-        .map_err(io_error)?;
+        };
         if !status.success() {
             return Err(format!("Database initialization failed ({status}). Check the runtime, available space and write permissions in {}.", self.work.display()));
         }
@@ -497,7 +516,36 @@ impl DbConfig<'_> {
 }
 
 impl DbServer {
+    #[cfg(test)]
+    pub(crate) fn test_child(child: Child, lock: Option<File>) -> Self {
+        Self {
+            child,
+            engine: Engine::MySql,
+            #[cfg(windows)]
+            mariadb: false,
+            data: PathBuf::new(),
+            control: None,
+            lock,
+            // The Windows fixture has no named shutdown event. On Unix the
+            // stand-in is already shutting down, so do not signal it again.
+            shutdown_sent: cfg!(unix),
+        }
+    }
+
     pub fn start(config: DbConfig<'_>) -> Result<Self, String> {
+        let mut slot = None;
+        match Self::stage(config, &mut slot) {
+            Ok(()) => Ok(slot.unwrap()),
+            Err(reason) => Err(match slot {
+                Some(server) => server.failed_start(reason),
+                None => reason,
+            }),
+        }
+    }
+
+    // Give the workspace ownership of the child immediately, before readiness
+    // checks can fail. A sibling service failing later uses the same rollback.
+    pub(crate) fn stage(config: DbConfig<'_>, slot: &mut Option<Self>) -> Result<(), String> {
         config.validate()?;
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, config.port));
         let reservation = startup::reserve("Database", config.port, Duration::ZERO)?;
@@ -556,37 +604,32 @@ impl DbServer {
             Engine::Postgres => config.postgres_command(&data)?,
         };
         drop(reservation);
-        let mut server = Self {
+        let server = slot.insert(Self {
             engine: config.engine,
             #[cfg(windows)]
             mariadb: config.mariadb,
             data,
             child: cmd.spawn().map_err(io_error)?,
             control,
+            shutdown_sent: false,
             lock: Some(lock),
-        };
-        let result = (|| {
-            server.await_ready(addr, setup)?;
-            if upgrading {
-                private_file(config.work, &version)?
-                    .persist(marker)
-                    .map_err(|e| io_error(e.error))?;
-            }
-            if setup && config.engine == Engine::Postgres {
-                config.query(true, &config.postgres_setup())?;
-            }
-            if config.query(false, "SELECT 1;\n")? != "1" {
-                return Err("The database did not return the expected result.".into());
-            }
-            if setup {
-                fs::write(ready, []).map_err(io_error)?;
-            }
-            Ok(())
-        })();
-        match result {
-            Ok(()) => Ok(server),
-            Err(reason) => Err(server.failed_start(reason)),
+        });
+        server.await_ready(addr, setup)?;
+        if upgrading {
+            private_file(config.work, &version)?
+                .persist(marker)
+                .map_err(|e| io_error(e.error))?;
         }
+        if setup && config.engine == Engine::Postgres {
+            config.query(true, &config.postgres_setup())?;
+        }
+        if config.query(false, "SELECT 1;\n")? != "1" {
+            return Err("The database did not return the expected result.".into());
+        }
+        if setup {
+            fs::write(ready, []).map_err(io_error)?;
+        }
+        Ok(())
     }
 
     fn owns_pid(&self, require_ready: bool) -> bool {
@@ -612,12 +655,12 @@ impl DbServer {
     }
 
     pub fn is_running(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        // An OS error does not confirm shutdown or permit releasing the lock.
+        !matches!(self.child.try_wait(), Ok(Some(_)))
     }
 
-    pub fn stop(&mut self) -> Result<(), String> {
-        if !self.is_running() {
-            self.lock.take();
+    pub(crate) fn request_stop(&mut self) -> Result<(), String> {
+        if self.shutdown_sent || self.child.try_wait().map_err(io_error)?.is_some() {
             return Ok(());
         }
         if let Some(control) = &self.control {
@@ -627,13 +670,15 @@ impl DbServer {
                         .into(),
                 );
             }
-            let status = command(control, &self.data)
-                .arg("stop")
-                .arg("-D")
-                .arg(&self.data)
-                .args(["-m", "fast", "-W"])
-                .status()
-                .map_err(io_error)?;
+            let status = startup::helper(
+                command(control, &self.data)
+                    .arg("stop")
+                    .arg("-D")
+                    .arg(&self.data)
+                    .args(["-m", "fast", "-W"]),
+                "PostgreSQL shutdown request",
+                Duration::from_secs(5),
+            )?;
             if !status.success() && self.is_running() {
                 return Err(format!(
                     "PostgreSQL shutdown failed ({status}). Wait and retry."
@@ -642,6 +687,12 @@ impl DbServer {
         } else {
             self.stop_mysql()?;
         }
+        self.shutdown_sent = true;
+        Ok(())
+    }
+
+    pub fn stop(&mut self) -> Result<(), String> {
+        self.request_stop()?;
         let start = Instant::now();
         while self.is_running() {
             if start.elapsed() > Duration::from_secs(20) {

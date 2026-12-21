@@ -1,4 +1,4 @@
-import type { Project, RunningProject, Service, ServiceId, Snapshot, TemplateId } from './api'
+import type { PhpRuntime, Project, RunningProject, Service, ServiceId, Snapshot, TemplateId } from './api'
 
 export const templateNames = {
   wordpress: 'WordPress',
@@ -60,11 +60,14 @@ export function needsRuntime(id: ServiceId, snapshot: Snapshot, project?: Projec
   return snapshot.services.some((service) => service.id === id && service.missing)
 }
 
+export function phpBuild({ php, fpm }: PhpRuntime, snapshot: Snapshot) {
+  const matches = (runtime: PhpRuntime) =>
+    runtime.php === php && (snapshot.platform === 'windows' || runtime.fpm === fpm)
+  return snapshot.phpVersions.find((build) => matches(build) || build.aliases?.some(matches))
+}
+
 export function projectPhp(project: Project, snapshot: Snapshot) {
-  const { php, fpm } = project.phpRuntime ?? snapshot.settings
-  return snapshot.phpVersions.find(
-    (build) => build.php === php && (snapshot.platform === 'windows' || build.fpm === fpm),
-  )
+  return phpBuild(project.phpRuntime ?? snapshot.settings, snapshot)
 }
 
 export function phpLabel(project: Project, snapshot: Snapshot) {
@@ -86,6 +89,8 @@ export function activeServices(project: Project, snapshot: Snapshot) {
 // Only the selected project carries live checks for ports in use by other applications.
 export function projectIssue(project: Project, snapshot: Snapshot) {
   if (project.id !== snapshot.selected) return null
+  const recovery = snapshot.services.find((s) => s.recovering)
+  if (recovery) return recovery.issue
   return snapshot.services.find(({ id, running, missing, issue }) => {
     if (!issue || running || missing) return false
     if (id === 'apache') return !snapshot.alternative || issue.includes('SMTP')
@@ -103,6 +108,7 @@ export function projectStatus(
     return { label: pending.title, tone: 'busy' }
   }
   if (project.id === snapshot.selected) {
+    if (snapshot.services.some((s) => s.recovering)) return { label: 'Shutting down', tone: 'busy' }
     if (snapshot.alternative !== null || snapshot.httpsIssue) return { label: 'Check ports', tone: 'warn' }
     if (!active?.web && projectIssue(project, snapshot)) return { label: 'Check setup', tone: 'warn' }
     if (snapshot.webSetup) return { label: 'Setup needed', tone: 'warn' }
@@ -113,6 +119,7 @@ export function projectStatus(
 }
 
 export function serviceStatus(service: Service, snapshot: Snapshot, pending: Progress | null): Status {
+  if (service.recovering) return { label: 'Stopping', tone: 'busy' }
   if (pending?.services.includes(service.id)) return { label: pending.title, tone: 'busy' }
   if (service.running) return { label: 'Running', tone: 'on' }
   if (service.missing) return { label: 'Missing', tone: 'warn' }
@@ -252,7 +259,7 @@ export function busyDatabase(project: Project, snapshot: Snapshot) {
   return databases.find((id) => project[id] && (
     owners.has(ports[databasePortKeys[id]]) ||
     (project.id === snapshot.selected && snapshot.services.some((s) =>
-      s.id === id && !s.running && !s.missing && s.issue))
+      s.id === id && !s.running && !s.missing && !s.recovering && s.issue))
   ))
 }
 

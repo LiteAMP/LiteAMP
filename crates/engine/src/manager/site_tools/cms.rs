@@ -11,12 +11,34 @@ pub(crate) fn prepare_port_change(
     project: &Project,
     port: u16,
 ) -> Result<Option<PortChange>, String> {
+    prepare_at(project, Path::new(&project.root), port)
+}
+
+/// A recovery operation must still allow a custom site to be recovered.
+/// If ownership cannot be verified, leave the file intact and tell the user
+/// how to check it. A failed write to a verified file remains a hard error.
+pub(in crate::manager) fn prepare_recovery(
+    project: &Project,
+    root: &Path,
+    port: u16,
+    warning: &mut Option<String>,
+) -> Option<PortChange> {
+    prepare_at(project, root, port).unwrap_or_else(|_| {
+        *warning = Some(format!(
+            "LiteAMP could not verify the site's database connection. Compare the CMS settings with Databases → Connection before using the site. The local {} port is {port}.",
+            project.mysql_name()
+        ));
+        None
+    })
+}
+
+fn prepare_at(project: &Project, root: &Path, port: u16) -> Result<Option<PortChange>, String> {
     let (name, wp) = match project.template {
         Some(TemplateId::Joomla) => ("configuration.php", false),
         Some(TemplateId::Wordpress) => ("wp-config.php", true),
         _ => return Ok(None),
     };
-    let path = Path::new(&project.root).join(name);
+    let path = root.join(name);
     let db = vault::existing_mysql(&project.id, port)?;
     PortChange::prepare(path, wp, &db)
 }

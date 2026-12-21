@@ -12,6 +12,7 @@
     project,
     snapshot,
     disabled,
+    initialized = false,
     expanded = false,
     focus,
   }: {
@@ -19,13 +20,13 @@
     project: Project
     snapshot: Snapshot
     disabled: boolean
+    initialized?: boolean
     expanded?: boolean
     focus?: 'mysql' | 'postgresql'
   } = $props()
 
   const current = $derived(projectPorts(draft, snapshot))
   const engine = $derived(serviceName('mysql', draft))
-  const initialized = $derived(project.id === snapshot.selected && snapshot.mysqlInitialized)
   const previous = $derived(projectPorts(project, snapshot))
   const fields = $derived(databases.filter((id) => draft[id] || focus === id))
   const cms = $derived(managedDatabaseConfig(project))
@@ -40,7 +41,9 @@
 
 <div class="database-ports">
   {#if !expanded}
-    {#if draft.mysql && !initialized}
+    {#if draft.mysql && initialized && !disabled}
+      <small>This project has {engine} data. To change engines, export it and import it into a new project.</small>
+    {:else if draft.mysql && !initialized}
       <div class="row wrap engine">
         <span id="engine-label">Database engine</span>
         <div class="tabs" role="group" aria-labelledby="engine-label">

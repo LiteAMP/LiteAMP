@@ -36,6 +36,7 @@ struct Engine {
     // The main event loop must handle Close even while startup or a service
     // operation owns the workspace. Only publish successfully saved changes.
     close_to_tray: AtomicBool,
+    settings_edited: AtomicBool,
 }
 impl Engine {
     fn sync_window_behavior(&self, launch: LaunchPreferences, tray_available: bool) {
@@ -73,10 +74,10 @@ fn with_workspace<T>(app: &AppHandle, f: impl FnOnce(&mut Workspace) -> Result<T
     if state.quitting.load(Ordering::Acquire) {
         return Err("LiteAMP is shutting down.".into());
     }
-    let was_running = engine.running();
+    let monitoring = engine.monitor_needed();
     let result = f(&mut engine);
     // A partially successful start can leave a live service even on error.
-    if !was_running && engine.running() {
+    if !monitoring && engine.monitor_needed() {
         state.service_started.notify_one();
     }
     result
@@ -92,7 +93,7 @@ fn monitor_services(handle: AppHandle) {
     while let Ok(workspace) = engine.lock() {
         let Ok(mut active) = state
             .service_started
-            .wait_while(workspace, |w| !w.running())
+            .wait_while(workspace, |w| !w.monitor_needed())
         else {
             return;
         };
@@ -237,8 +238,19 @@ async fn stop_all(app: AppHandle) -> Result<Snapshot> {
     change(app, |w| w.stop_all()).await
 }
 #[tauri::command]
-async fn save_project(app: AppHandle, project: Project) -> Result<Snapshot> {
-    change(app, move |w| w.save_project(project)).await
+async fn project_options(
+    app: AppHandle,
+    id: String,
+    root: String,
+) -> Result<(Option<Project>, bool)> {
+    worker(move || with_workspace(&app, |w| w.project_options(&id, &root))).await
+}
+#[tauri::command]
+async fn save_project(app: AppHandle, project: Project, stop: Option<bool>) -> Result<Snapshot> {
+    change(app, move |w| {
+        w.save_project_with_stop(project, stop.unwrap_or(false))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -296,8 +308,8 @@ async fn import_projects(app: AppHandle, projects: Vec<Project>) -> Result<Snaps
     change(app, move |w| w.import_projects(projects)).await
 }
 #[tauri::command]
-async fn remove_project(app: AppHandle, id: String) -> Result<Snapshot> {
-    change(app, move |w| w.remove(id)).await
+async fn remove_project(app: AppHandle, id: String, stop: Option<bool>) -> Result<Snapshot> {
+    change(app, move |w| w.remove_with_stop(id, stop.unwrap_or(false))).await
 }
 #[tauri::command]
 async fn select_project(app: AppHandle, id: String) -> Result<Snapshot> {
@@ -610,6 +622,16 @@ async fn open_tray(app: AppHandle) -> Result<()> {
 }
 
 #[tauri::command]
+fn set_settings_edited(window: WebviewWindow, edited: bool) {
+    if window.label() == "main" {
+        window
+            .state::<Engine>()
+            .settings_edited
+            .store(edited, Ordering::Release);
+    }
+}
+
+#[tauri::command]
 async fn quit(app: AppHandle) -> Result<()> {
     let state = app.state::<Engine>();
     if state.quitting.swap(true, Ordering::AcqRel) {
@@ -638,6 +660,16 @@ async fn quit(app: AppHandle) -> Result<()> {
     Ok(())
 }
 fn request_quit(app: AppHandle) {
+    // Native Quit can arrive while the dashboard is hidden. Reuse the
+    // dashboard's review/discard dialog. Confirmed quits call quit directly.
+    if app
+        .state::<Engine>()
+        .settings_edited
+        .load(Ordering::Acquire)
+    {
+        tray::request_dashboard(&app, "close");
+        return;
+    }
     tauri::async_runtime::spawn(async move {
         if let Err(e) = quit(app.clone()).await {
             tray::request_dashboard(&app, "logs");
@@ -788,6 +820,7 @@ fn main() {
             test_xdebug,
             control,
             stop_all,
+            project_options,
             save_project,
             save_project_ports,
             sync_cms_port,
@@ -829,6 +862,7 @@ fn main() {
             hide_window,
             show_dashboard,
             open_tray,
+            set_settings_edited,
             quit
         ])
         .build(context)

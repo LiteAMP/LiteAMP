@@ -1,120 +1,13 @@
 //! Run Composer without a shell or an interactive console. One shared pipe
 //! preserves the order of stdout and stderr, including progress without '\n'.
+use crate::child_group::ChildGroup;
 use std::{
     io::{self, PipeReader, Read},
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::Duration,
 };
-
-struct Running {
-    child: Child,
-    #[cfg(windows)]
-    job: Option<std::os::windows::io::OwnedHandle>,
-    finished: bool,
-}
-
-#[cfg(windows)]
-impl Running {
-    fn spawn(command: &mut Command) -> Result<Self, String> {
-        use std::os::windows::{
-            io::AsRawHandle,
-            process::{ChildExt, CommandExt},
-        };
-        use windows_sys::Win32::System::{
-            JobObjects::AssignProcessToJobObject,
-            Threading::{ResumeThread, CREATE_NO_WINDOW, CREATE_SUSPENDED},
-        };
-
-        // Assign the job before PHP can start scripts, plugins or Git.
-        let job = crate::web::job()?;
-        let spawned = command
-            .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
-            .spawn();
-        command.creation_flags(CREATE_NO_WINDOW);
-        let mut child = spawned.map_err(launch_error)?;
-        // SAFETY: The job, process and suspended primary thread handles stay
-        // alive until the call completes. Never resume an unsupervised child.
-        if unsafe {
-            AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) == 0
-                || ResumeThread(child.main_thread_handle().as_raw_handle()) == u32::MAX
-        } {
-            let err = io::Error::last_os_error();
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(launch_error(err));
-        }
-        Ok(Self {
-            child,
-            job: Some(job),
-            finished: false,
-        })
-    }
-
-    fn exited(&mut self) -> io::Result<bool> {
-        Ok(self.child.try_wait()?.is_some())
-    }
-
-    fn stop_group(&mut self) {
-        // Closing the last job handle also terminates any descendants.
-        self.job.take();
-    }
-}
-
-#[cfg(unix)]
-impl Running {
-    fn spawn(command: &mut Command) -> Result<Self, String> {
-        use std::os::unix::process::CommandExt;
-        let child = command.process_group(0).spawn().map_err(launch_error)?;
-        Ok(Self {
-            child,
-            finished: false,
-        })
-    }
-
-    fn exited(&mut self) -> io::Result<bool> {
-        // Keep the group leader unreaped until stop_group, so its process
-        // group ID cannot be reused while a script still owns the output pipe.
-        // SAFETY: info is zero-initialized for WNOHANG and is writable here.
-        unsafe {
-            let mut info: libc::siginfo_t = std::mem::zeroed();
-            let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
-            if libc::waitid(libc::P_PID, self.child.id(), &mut info, flags) < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    return Ok(false);
-                }
-                return Err(err);
-            }
-            Ok(info.si_pid() != 0)
-        }
-    }
-
-    fn stop_group(&mut self) {
-        // SAFETY: A negative ID targets only this private, unreaped group.
-        if unsafe { libc::kill(-(self.child.id() as libc::pid_t), libc::SIGKILL) } != 0 {
-            let _ = self.child.kill();
-        }
-    }
-}
-
-impl Running {
-    fn finish(&mut self) -> io::Result<i32> {
-        self.stop_group();
-        let status = self.child.wait()?;
-        self.finished = true;
-        Ok(status.code().unwrap_or(-1))
-    }
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        if !self.finished {
-            let _ = self.finish();
-        }
-    }
-}
 
 // Only this worker reads the pipe. Read at most the number of bytes already
 // present, so a silent subprocess cannot delay cancellation or hold up quit.
@@ -184,7 +77,7 @@ pub(crate) fn run(
         .stdin(Stdio::null())
         .stdout(writer.try_clone().map_err(launch_error)?)
         .stderr(writer);
-    let spawned = Running::spawn(command);
+    let spawned = ChildGroup::spawn(command).map_err(launch_error);
     // The caller owns Command. Release its copies of both write handles now.
     command.stdout(Stdio::null()).stderr(Stdio::null());
     let mut process = spawned?;
@@ -224,7 +117,7 @@ pub(crate) fn run(
             if pending > 0 {
                 output(&String::from_utf8_lossy(&buf[..pending]));
             }
-            return process.finish().map_err(io_error);
+            return Ok(process.finish().map_err(io_error)?.code().unwrap_or(-1));
         }
     }
 }

@@ -5,14 +5,18 @@
     type AppInfo, type AppUpdate, type UpdateProgress,
   } from './api'
   import { copy, errorText } from './workspace'
+  import { cacheKey, cachedCheck, dailyKey, nextCheck } from './updateNotice'
+  import UpdateBanner from './UpdateBanner.svelte'
   import Modal from './Modal.svelte'
   import Icon from './Icon.svelte'
 
   let {
-    platform, dismiss, refresh, open, disabled, running, settingsEdited, composerBusy,
+    platform, dismiss, refresh, open, disabled, running, settingsEdited, composerBusy, tray, review,
     available = $bindable(false), updating = $bindable(false),
   }: {
     platform: string
+    tray: boolean
+    review: () => void
     dismiss: () => void
     refresh: () => Promise<void>
     open: boolean
@@ -29,9 +33,6 @@
   const os = $derived(platform === 'macos' ? 'macOS' : platform === 'windows' ? 'Windows' : 'Linux')
   const arch = $derived(info?.arch === 'x86_64' ? 'x64' : info?.arch === 'aarch64' ? 'ARM64' : info?.arch)
 
-  const dailyKey = 'liteamp.updates.daily'
-  const cacheKey = 'liteamp.updates.last'
-  const day = 24 * 60 * 60 * 1000
   const phases = { download: 'Downloading', verify: 'Verifying update', install: 'Installing update' }
   let daily = $state(localStorage.getItem(dailyKey) !== 'off')
   let latest = $state.raw<AppUpdate | null>(null)
@@ -44,6 +45,7 @@
   let cancelled = $state(false)
   let installed = $state(false)
   let attempted = 0
+  let mounted = false
   let timer: ReturnType<typeof setTimeout>
   const percent = $derived(progress?.phase === 'download' && progress.total > 0
     ? Math.min(100, Math.floor(progress.received * 100 / progress.total))
@@ -53,36 +55,54 @@
     : composerBusy ? 'Finish or stop the Composer operation before updating LiteAMP.'
     : disabled ? 'Wait for the current operation to finish.' : '')
 
-  // One delayed check per day in the main window. The installer always
-  // rechecks the release and verifies the download independently of this cache.
+  function restoreCheck() {
+    if (!info) return false
+    const cache = cachedCheck(localStorage.getItem(cacheKey), info.version)
+    if (!cache) return false
+    attempted = cache.attempted
+    checked = cache.checked
+    latest = cache.latest
+    available = !!latest
+    return true
+  }
+
+  // Only one check is needed when the dashboard and Quick controls wake up
+  // together. Manual checks always go to GitHub. Installation verifies again.
+  async function automaticCheck() {
+    const run = async () => {
+      if (!mounted || !daily || checking || updating || installed) return
+      if (restoreCheck()) schedule()
+      else await check(false)
+    }
+    if (navigator.locks) await navigator.locks.request(cacheKey, run)
+    else await run()
+  }
+
   function schedule() {
     clearTimeout(timer)
-    if (!daily || !info || installed) return
-    const delay = Math.min(day, Math.max(10_000, attempted + day - Date.now()))
-    timer = setTimeout(() => void check(false), delay)
+    if (!mounted || !daily || !info || installed || checking || updating) return
+    timer = setTimeout(automaticCheck, Math.max(10_000, nextCheck(attempted, checked)))
   }
 
   onMount(() => {
-    let mounted = true
+    mounted = true
+    const sync = (event: StorageEvent) => {
+      if (event.key === dailyKey) daily = event.newValue !== 'off'
+      else if (event.key === cacheKey && !checking && !updating) restoreCheck()
+      else return
+      schedule()
+    }
+    window.addEventListener('storage', sync)
     appInfo().then((result) => {
       if (!mounted) return
       info = result
-      try {
-        const cache = JSON.parse(localStorage.getItem(cacheKey) ?? 'null')
-        if (cache?.version === info.version && Number.isFinite(cache.attempted)) {
-          attempted = cache.attempted
-          checked = cache.checked === true && Date.now() - attempted < day
-          if (typeof cache.latest?.version === 'string' && Number.isFinite(cache.latest.size)) {
-            latest = cache.latest
-            available = true
-          }
-        }
-      } catch { /* A missing or unreadable cache triggers a fresh check. */ }
+      restoreCheck()
       schedule()
     }).catch((err) => (error = errorText(err)))
     return () => {
       mounted = false
       clearTimeout(timer)
+      window.removeEventListener('storage', sync)
     }
   })
 
@@ -105,6 +125,8 @@
       checked = true
     } catch (err) {
       if (manual) updateError = errorText(err)
+      latest = null
+      available = false
     } finally {
       checking = false
       try {
@@ -170,6 +192,12 @@
     }
   }
 </script>
+
+{#if latest && daily && !installed}
+  {#key latest.version}
+    <UpdateBanner offer={latest} {tray} {review} />
+  {/key}
+{/if}
 
 {#if open}
   <Modal title="About LiteAMP" {dismiss} locked={updating}>

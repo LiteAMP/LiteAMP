@@ -63,6 +63,7 @@
   const alternative = $derived(snapshot.alternative ?? undefined)
   const missing = $derived(missingRuntimes(project, snapshot))
   const issue = $derived(projectIssue(project, snapshot))
+  const recovering = $derived(snapshot.services.some((service) => service.recovering))
   const choosePhp = $derived(
     !tray && missing.includes('PHP') && (project.phpRuntime || snapshot.phpVersions.length),
   )
@@ -107,7 +108,9 @@
     </p>
   {/if}
   <div class={tray ? 'tray-actions' : 'buttonbar'}>
-    {#if (issue || snapshot.httpsIssue) && !ready}
+    {#if recovering && !ready}
+      <button class="btn" disabled>Waiting for shutdown…</button>
+    {:else if (issue || snapshot.httpsIssue) && !ready}
       <button class="btn primary" onclick={tray ? setupWeb : edit} {disabled}>
         <Icon name="settings-2" size="sm" />{tray ? 'View settings' : 'Edit project'}
       </button>
@@ -169,7 +172,7 @@
 
 {#snippet groupActions()}
   {#if count}
-    <button class="btn" onclick={() => run('restart')} title="Restart {project.name}" {disabled}>
+    <button class="btn" onclick={() => run('restart')} title="Restart {project.name}" disabled={disabled || recovering}>
       <Icon name="rotate-cw" size="sm" />Restart
     </button>
     <button class="btn" onclick={() => run('stop')} title="Stop {project.name}" {disabled}
@@ -200,7 +203,7 @@
       aria-label="{name} service"
       title="{service.running ? 'Stop' : 'Start'} {name}"
       onclick={() => toggle(service)}
-      {disabled}
+      disabled={disabled || service.recovering}
     ></button>
   {/if}
 {/snippet}
@@ -249,7 +252,7 @@
       <div class="grow break">{issue}</div>
       <div class="row">
         <button class="btn" onclick={() => recheck()} {disabled}>Recheck</button>
-        <button class="btn" onclick={edit} {disabled}>Edit project</button>
+        {#if !recovering}<button class="btn" onclick={edit} {disabled}>Edit project</button>{/if}
       </div>
     </div>
   {:else if snapshot.httpsIssue || alternative}

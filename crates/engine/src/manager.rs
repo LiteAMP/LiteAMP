@@ -16,6 +16,9 @@ use uuid::Uuid;
 pub(crate) mod database_tools;
 mod php_extensions;
 mod ports;
+mod recovery;
+#[cfg(test)]
+mod service_tests;
 pub(crate) mod site_tools;
 pub(crate) mod templates;
 
@@ -46,6 +49,7 @@ pub struct Log {
 pub struct Service {
     pub id: ServiceId,
     pub running: bool,
+    pub recovering: bool,
     pub missing: bool,
     pub port: Option<u16>,
     pub version: String,
@@ -75,6 +79,8 @@ pub struct Snapshot {
     pub launch: LaunchPreferences,
     #[serde(rename = "launchError")]
     pub launch_error: Option<String>,
+    #[serde(rename = "cmsWarning", skip_serializing_if = "Option::is_none")]
+    pub cms_warning: Option<String>,
     pub services: Vec<Service>,
     pub logs: Vec<Log>,
     pub alternative: Option<u16>,
@@ -179,11 +185,14 @@ pub struct Manager {
     pub(crate) home: PathBuf,
     pub(crate) cfg: Config,
     stacks: HashMap<String, Stack>,
+    recovering: Vec<recovery::PendingShutdown>,
+    pending_service_change: bool,
     router: crate::router::Router,
     inboxes: VecDeque<(String, Inbox)>,
     logs: HashMap<String, VecDeque<Log>>,
     launch_handled: bool,
     launch_error: Option<String>,
+    pending_cms_warning: Option<String>,
     pub tray: bool,
     _instance: fs::File,
 }
@@ -208,11 +217,14 @@ impl Manager {
             home,
             cfg,
             stacks: HashMap::new(),
+            recovering: Vec::new(),
+            pending_service_change: false,
             router: Default::default(),
             inboxes: VecDeque::new(),
             logs: HashMap::new(),
             launch_handled: false,
             launch_error: None,
+            pending_cms_warning: None,
             tray: false,
             _instance: lock,
         };
@@ -239,7 +251,7 @@ impl Manager {
     }
 
     pub fn running(&self) -> bool {
-        !self.stacks.is_empty()
+        !self.stacks.is_empty() || !self.recovering.is_empty()
     }
 
     fn targets(&self, id: &str) -> Targets {
@@ -289,10 +301,20 @@ impl Manager {
         Ok(self.mail_list())
     }
 
-    // Only the monitor consumes mail notifications. A snapshot read by
-    // another window must not suppress an update to an open inbox.
+    // A snapshot can discover the last exit before the monitor wakes. Keep
+    // one notification pending even when there are no more children to poll.
+    pub fn monitor_needed(&self) -> bool {
+        self.pending_service_change || self.running()
+    }
+
     pub fn poll_services(&mut self) -> bool {
-        let mut changed = self.reconcile();
+        self.reconcile();
+        // The shutdown event or PID file can appear late in recovery. Retry
+        // only on the monitor tick, never from a read of the dashboard.
+        for pending in &mut self.recovering {
+            let _ = pending.server.request_stop();
+        }
+        let mut changed = std::mem::take(&mut self.pending_service_change);
         for (id, inbox) in &self.inboxes {
             if let Some(stack) = self.stacks.get_mut(id) {
                 if stack.smtp.is_some() && inbox.update_latest(&mut stack.latest_mail) {
@@ -305,6 +327,17 @@ impl Manager {
 
     pub fn reconcile(&mut self) -> bool {
         let mut events = Vec::new();
+        self.recovering.retain_mut(|pending| {
+            if pending.server.is_running() {
+                return true;
+            }
+            events.push((
+                pending.project.clone(),
+                pending.source,
+                "Database shutdown complete. You can retry now.",
+            ));
+            false
+        });
         for (id, stack) in &mut self.stacks {
             if stack.web.as_mut().is_some_and(|s| !s.is_running()) {
                 stack.web = None;
@@ -342,6 +375,7 @@ impl Manager {
             }
         }
         if !events.is_empty() {
+            self.pending_service_change = true;
             self.stacks.retain(|_, s| s.active());
             self.prune_inboxes();
             for (id, source, message) in events {
@@ -368,10 +402,7 @@ impl Manager {
                     Some(pin) => (&pin.php, &pin.fpm),
                     None => (&self.cfg.settings.php, &self.cfg.settings.fpm),
                 };
-                if let Some(item) = php_versions
-                    .iter_mut()
-                    .find(|item| &item.php == php && &item.fpm == fpm)
-                {
+                if let Some(item) = php_versions.iter_mut().find(|item| item.matches(php, fpm)) {
                     item.version.clone_from(&web.php_version);
                 }
             }
@@ -397,7 +428,10 @@ impl Manager {
                 let path = id.path(s);
                 let installed = Path::new(path).is_file();
                 let missing_fpm = id == ServiceId::Php && cfg!(unix) && !Path::new(&s.fpm).is_file();
-                let issue = if id == ServiceId::Php && p.php_runtime.as_ref().is_some_and(|runtime| runtime.validate().is_err()) {
+                let recovery = self.recovering.iter().find(|db| db.project == p.id && db.service == id);
+                let issue = if let Some(pending) = recovery {
+                    Some(pending.message.clone())
+                } else if id == ServiceId::Php && p.php_runtime.as_ref().is_some_and(|runtime| runtime.validate().is_err()) {
                     Some("This project's PHP build is unavailable. Choose another in Project settings.".into())
                 } else if !installed {
                     Some(format!(
@@ -425,8 +459,9 @@ impl Manager {
                 };
                 Service {
                     id,
+                    recovering: recovery.is_some(),
                     version: if id == ServiceId::Php {
-                        php_versions.iter().find(|item| item.php == s.php && item.fpm == s.fpm)
+                        php_versions.iter().find(|item| item.matches(&s.php, &s.fpm))
                             .map(|v| v.version.clone()).unwrap_or_else(|| crate::php_versions::php_version(path))
                     } else {
                         known_version(path)
@@ -449,6 +484,9 @@ impl Manager {
             running_projects,
             launch: self.cfg.launch,
             launch_error: self.launch_error.clone(),
+            // Changes return a snapshot under the same lock. Never repeat a
+            // restore or reattachment warning on subsequent refreshes.
+            cms_warning: self.pending_cms_warning.take(),
             web_setup: self.web_setup(),
             https_issue: if p.https
                 && !active.web
@@ -482,6 +520,7 @@ impl Manager {
     }
 
     pub(crate) fn require_stopped(&self) -> Result<(), String> {
+        self.require_shutdown_complete(None)?;
         if self.running() {
             Err("Stop the running services before making this change.".into())
         } else {
@@ -567,8 +606,34 @@ impl Manager {
         }
         Ok(real)
     }
-    pub fn save_project(&mut self, mut p: Project) -> Result<(), String> {
+    fn mysql_initialized(&self, id: &str) -> Result<bool, String> {
+        self.home
+            .join("projects")
+            .join(id)
+            .join("mysql/data")
+            .try_exists()
+            .map_err(|e| format!("Could not check project database. {e}"))
+    }
+
+    // Only probe the target of an open editor, never every site at startup.
+    pub fn project_options(&self, id: &str, root: &str) -> Result<(Option<Project>, bool), String> {
+        if !id.is_empty() {
+            let target = self.cfg.project(id)?;
+            return Ok((None, self.mysql_initialized(&target.id)?));
+        }
+        if let Some(site) = self.archived_project(root) {
+            return Ok((Some(site.clone()), self.mysql_initialized(&site.id)?));
+        }
+        Ok((None, false))
+    }
+
+    pub fn save_project(&mut self, p: Project) -> Result<(), String> {
+        self.save_project_with_stop(p, false)
+    }
+
+    pub fn save_project_with_stop(&mut self, mut p: Project, stop: bool) -> Result<(), String> {
         self.reconcile();
+        self.require_shutdown_complete(Some(&p.id))?;
         let mut cfg = self.cfg.clone();
         p.name = p.name.trim().to_string();
         p.normalize_hosts();
@@ -582,6 +647,7 @@ impl Manager {
             if cfg
                 .projects
                 .iter()
+                .chain(&cfg.archived)
                 .find(|old| old.id == p.id)
                 .and_then(|old| old.php_runtime.as_ref())
                 != Some(runtime)
@@ -590,25 +656,12 @@ impl Manager {
             }
         }
         let mut reload_php = None;
-        if p.id.is_empty() {
-            p.template = None;
-            p.admin_user.clear();
-            p.id = if let Some(i) = cfg
-                .archived
-                .iter()
-                .position(|q| fs::canonicalize(&q.root).ok().as_ref() == Some(&real))
-            {
-                let previous = cfg.archived.remove(i);
-                p.template = previous.template;
-                p.admin_user = previous.admin_user;
-                p.php_runtime = p.php_runtime.or(previous.php_runtime);
-                p.mysql_port = p.mysql_port.or(previous.mysql_port);
-                p.mariadb = previous.mariadb;
-                p.postgres_port = p.postgres_port.or(previous.postgres_port);
-                previous.id
-            } else {
-                Uuid::new_v4().simple().to_string()
-            };
+        if self.reattach_project(&mut cfg, &mut p, &real)? || p.id.is_empty() {
+            if p.id.is_empty() {
+                p.template = None;
+                p.admin_user.clear();
+                p.id = Uuid::new_v4().simple().to_string();
+            }
             cfg.selected = p.id.clone();
             cfg.projects.push(p);
         } else {
@@ -619,21 +672,14 @@ impl Manager {
                 .ok_or("Project not found.")?;
             p.template = previous.template;
             p.admin_user = previous.admin_user.clone();
-            if p.mariadb != previous.mariadb
-                && self
-                    .home
-                    .join("projects")
-                    .join(&p.id)
-                    .join("mysql/data")
-                    .try_exists()
-                    .map_err(|e| format!("Could not check project database. {e}"))?
-            {
+            if p.mariadb != previous.mariadb && self.mysql_initialized(&p.id)? {
                 return Err(format!("This project already has {} data. To switch engines, export SQL and import it into a new project.", previous.mysql_name()));
             }
             if previous.host != p.host && crate::domains::mapping(&previous.host)?.owned {
                 return Err("Disconnect the old domain in Settings before changing it.".into());
             }
-            if self.stacks.contains_key(&p.id)
+            if !stop
+                && self.stacks.contains_key(&p.id)
                 && (p.mysql_port != previous.mysql_port
                     || p.postgres_port != previous.postgres_port
                     || p.port != previous.port
@@ -653,6 +699,13 @@ impl Manager {
                 return Err(
                     "Stop this project's services before changing its configuration.".into(),
                 );
+            }
+            if stop && self.stacks.contains_key(&p.id) {
+                let id = p.id.clone();
+                *previous = p;
+                self.commit_stopping(cfg, &id)?;
+                self.record_for(&id, "LiteAMP", "Project saved. Services stopped.");
+                return Ok(());
             }
             if p.php_runtime != previous.php_runtime && self.targets(&p.id).web {
                 reload_php = Some(p.id.clone());
@@ -696,6 +749,12 @@ impl Manager {
     }
 
     pub fn remove(&mut self, id: String) -> Result<(), String> {
+        self.remove_with_stop(id, false)
+    }
+
+    pub fn remove_with_stop(&mut self, id: String, stop: bool) -> Result<(), String> {
+        self.reconcile();
+        self.require_shutdown_complete(Some(&id))?;
         let mut cfg = self.cfg.clone();
         if cfg.projects.len() == 1 {
             return Err("Keep at least one project.".into());
@@ -711,14 +770,14 @@ impl Manager {
                     .into(),
             );
         }
-        if self.stacks.contains_key(&id) {
+        if !stop && self.stacks.contains_key(&id) {
             return Err("Stop this project's services before removing it.".into());
         }
         cfg.archived.push(cfg.projects.remove(idx));
         if cfg.selected == id {
             cfg.selected = cfg.projects[0].id.clone();
         }
-        self.commit(cfg)?;
+        self.commit_stopping(cfg, &id)?;
         self.inboxes.retain(|(key, _)| key != &id);
         self.record(
             "LiteAMP",
@@ -878,6 +937,9 @@ impl Manager {
             mysql: targets.mysql && !active.mysql,
             pg: targets.pg && !active.pg,
         };
+        if need.mysql || need.pg {
+            self.require_shutdown_complete(Some(id))?;
+        }
         let mut cfg = self.cfg.clone();
         let p = cfg
             .projects
@@ -947,37 +1009,49 @@ impl Manager {
             None
         };
         // All children stay local to this attempt until every check succeeds.
-        // Dropping a staged handle shuts down only that newly started server.
-        let start_db = |engine, folder: &str, path: &str, port: u16| {
-            let dir = work.join(folder);
-            let secrets = vault::access(&p.id, engine, port, &dir)?;
-            let account = &secrets.project;
-            DbServer::start(DbConfig {
-                engine,
-                mariadb: engine == Engine::MySql && p.mariadb,
-                mysql_options: s.mysql_options,
-                postgres_options: s.postgres_options,
-                binary: Path::new(path),
-                work: &dir,
-                port,
-                user: &account.user,
-                database: &account.database,
-                password: &account.password,
-                admin_password: &secrets.admin,
-            })
-        };
+        // Keep each staged server even if its own or a sibling's checks fail.
+        let start_db =
+            |engine, folder: &str, path: &str, port: u16, slot: &mut Option<DbServer>| {
+                let dir = work.join(folder);
+                let secrets = vault::access(&p.id, engine, port, &dir)?;
+                let account = &secrets.project;
+                DbServer::stage(
+                    DbConfig {
+                        engine,
+                        mariadb: engine == Engine::MySql && p.mariadb,
+                        mysql_options: s.mysql_options,
+                        postgres_options: s.postgres_options,
+                        binary: Path::new(path),
+                        work: &dir,
+                        port,
+                        user: &account.user,
+                        database: &account.database,
+                        password: &account.password,
+                        admin_password: &secrets.admin,
+                    },
+                    slot,
+                )
+            };
         let plan = if need.web {
             cfg.extension_plan(&self.home, s)?
         } else {
             None
         };
-        let (web, mysql, pg) = std::thread::scope(|scope| {
-            let mysql = need
-                .mysql
-                .then(|| scope.spawn(|| start_db(Engine::MySql, "mysql", &s.mysqld, s.mysql_port)));
+        let (mut mysql, mut pg) = (None, None);
+        let (web, mysql_result, pg_result) = std::thread::scope(|scope| {
+            let mysql = need.mysql.then(|| {
+                scope
+                    .spawn(|| start_db(Engine::MySql, "mysql", &s.mysqld, s.mysql_port, &mut mysql))
+            });
             let pg = need.pg.then(|| {
                 scope.spawn(|| {
-                    start_db(Engine::Postgres, "postgresql", &s.postgres, s.postgres_port)
+                    start_db(
+                        Engine::Postgres,
+                        "postgresql",
+                        &s.postgres,
+                        s.postgres_port,
+                        &mut pg,
+                    )
                 })
             });
             let web = need
@@ -1010,23 +1084,34 @@ impl Manager {
                     )
                 })
                 .transpose();
-            let join = |handle: std::thread::ScopedJoinHandle<'_, Result<DbServer, String>>| {
+            let join = |handle: std::thread::ScopedJoinHandle<'_, Result<(), String>>| {
                 handle
                     .join()
                     .map_err(|_| "A database worker failed to start.".to_owned())?
             };
             (web, mysql.map(join).transpose(), pg.map(join).transpose())
         });
-        let web = web?;
-        if let Some(server) = &web {
-            templates::check_runtime(p, &server.php_version)?;
-        }
         let mysql_name = p.mysql_name();
-        let mysql = mysql.map_err(|e| format!("{mysql_name} failed to start. {e}"))?;
-        let pg = pg.map_err(|e| format!("PostgreSQL failed to start. {e}"))?;
-        if self.cfg.project(id)? != cfg.project(id)? {
-            self.commit(cfg)?
-        }
+        let checked = web
+            .and_then(|web| {
+                if let Some(server) = &web {
+                    templates::check_runtime(p, &server.php_version)?;
+                }
+                mysql_result
+                    .map_err(|e| format!("{mysql_name} failed to start for {}. {e}", p.name))?;
+                pg_result.map_err(|e| format!("PostgreSQL failed to start for {}. {e}", p.name))?;
+                Ok(web)
+            })
+            .and_then(|web| {
+                if self.cfg.project(id)? != cfg.project(id)? {
+                    self.commit(cfg)?
+                }
+                Ok(web)
+            });
+        let web = match checked {
+            Ok(web) => web,
+            Err(reason) => return Err(self.rollback_databases(id, mysql, pg, reason)),
+        };
         if let Some(v) = web {
             self.stacks.entry(id.to_owned()).or_default().web = Some(v);
             if let Some((inbox, server)) = mail {
@@ -1058,7 +1143,7 @@ impl Manager {
 
     fn stop_targets(&mut self, id: &str, t: Targets) -> Result<(), String> {
         let Some(stack) = self.stacks.get_mut(id) else {
-            return Ok(());
+            return self.require_shutdown_complete(Some(id));
         };
         let mut messages = Vec::new();
         if t.web {
@@ -1098,7 +1183,7 @@ impl Manager {
             self.record_for(id, source, message);
         }
         if problems.is_empty() {
-            Ok(())
+            self.require_shutdown_complete(Some(id))
         } else {
             Err(problems.join(" "))
         }
@@ -1106,6 +1191,7 @@ impl Manager {
 
     pub fn stop_all(&mut self) -> Result<(), String> {
         self.reconcile();
+        self.require_shutdown_complete(None)?;
         let mut errors = Vec::new();
         for id in self.stacks.keys().cloned().collect::<Vec<_>>() {
             if let Err(error) = self.stop_targets(&id, self.targets(&id)) {
@@ -1127,6 +1213,7 @@ impl Manager {
         install: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
         self.reconcile();
+        self.require_shutdown_complete(None)?;
         let running: Vec<_> = self
             .stacks
             .iter()

@@ -136,6 +136,7 @@
   const trayName = $derived(platform === 'macos' ? 'menu bar' : 'system tray')
   const windows = $derived(platform === 'windows')
   const visibleFields = $derived(fields.filter(([key]) => key !== 'fpm' || !windows))
+  const savedPaths = $derived(JSON.stringify(visibleFields.map(([key]) => settings[key])))
   const pathsChanged = $derived(visibleFields.some(([key]) => settings[key] !== draft[key]))
   const dirty = $derived<ChangeSection[]>([
     ...(pathsChanged ? ['runtimes' as const] : []),
@@ -495,6 +496,7 @@
     {:else if section === 'runtimes'}
       <RuntimeUpdates
         disabled={busy}
+        {savedPaths}
         {running}
         {changed}
         {installing}
@@ -607,6 +609,8 @@
             bind:debugEdits
             bind:working={buildBusy}
             runtimes={() => navigate('runtimes')}
+            editProject={() => editServices()}
+            {refresh}
           />
         {:catch error}
           <p class="field-error break" role="alert">{errorText(error)}</p>
