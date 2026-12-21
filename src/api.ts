@@ -297,5 +297,11 @@ export const quit = () => invoke<void>('quit')
 export const exportLogs = (text: string) => invoke<void>('export_logs', { text })
 export const openTray = () => invoke<void>('open_tray')
 export const showDashboard = (page: Destination) => invoke<void>('show_dashboard', { page })
-export const subscribe = (callback: (event: Notice) => void) =>
-  listen<Notice>('liteamp', (event) => callback(event.payload))
+export function subscribe(callback: (event: Notice) => void) {
+  // The very first tray action can create the dashboard. Its destination
+  // travels with the URL because the event listener doesn't exist yet.
+  const destinations: Destination[] = ['logs', 'settings', 'mail', 'general', 'runtimes', 'web', 'apache', 'php', 'mysql', 'postgresql']
+  const initial = destinations.find(page => location.hash === '#' + page)
+  if (initial) callback(initial)
+  return listen<Notice>('liteamp', (event) => callback(event.payload))
+}

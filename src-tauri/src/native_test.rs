@@ -6,13 +6,15 @@ use std::{
     sync::OnceLock,
     time::{Duration, Instant},
 };
-use tauri::{webview::PageLoadEvent, Builder, Context, Wry};
+use tauri::{webview::PageLoadEvent, AppHandle, Builder, Context, Manager, Wry};
 
 // Elapsed times share one monotonic origin. Loading the page and opening
 // the workspace may overlap, so these are checkpoints, not additive costs.
 static ENTRY: OnceLock<Instant> = OnceLock::new();
 static BUILT: OnceLock<u128> = OnceLock::new();
-static SETUP: OnceLock<u128> = OnceLock::new();
+static WINDOW_START: OnceLock<u128> = OnceLock::new();
+static WINDOW: OnceLock<u128> = OnceLock::new();
+static WORKSPACE_START: OnceLock<u128> = OnceLock::new();
 static WORKSPACE: OnceLock<u128> = OnceLock::new();
 static PAGE: OnceLock<u128> = OnceLock::new();
 
@@ -29,12 +31,54 @@ pub fn app_built() {
 }
 
 pub fn start_workspace() -> PathBuf {
-    SETUP.get_or_init(elapsed_ms);
+    WORKSPACE_START.get_or_init(elapsed_ms);
     directory().join("workspace")
 }
 
 pub fn workspace_opened() {
     WORKSPACE.get_or_init(elapsed_ms);
+}
+
+pub fn window_start() {
+    WINDOW_START.get_or_init(elapsed_ms);
+}
+
+pub fn window_created() {
+    WINDOW.get_or_init(elapsed_ms);
+}
+
+pub fn check_tray_launch(app: &AppHandle, visible: bool) {
+    if env::var("LITEAMP_TEST_TRAY").as_deref() != Ok("1") {
+        return;
+    }
+    let dir = directory();
+    let pid = std::process::id();
+    if visible {
+        assert!(
+            app.tray_by_id("liteamp").is_none(),
+            "Ignored start-in-tray preference"
+        );
+        fs::create_dir(dir.join(format!("fallback-{pid}"))).unwrap();
+        return;
+    }
+    assert!(app.tray_by_id("liteamp").is_some() && app.webview_windows().is_empty());
+    fs::create_dir(dir.join(format!("tray-{pid}"))).unwrap();
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        let open = dir.join(format!("open-{pid}"));
+        for _ in 0..600 {
+            if open.is_dir() {
+                if !handle.webview_windows().is_empty() {
+                    handle.exit(1);
+                    return;
+                }
+                crate::tray::request_dashboard(&handle, "settings");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        handle.exit(1);
+    });
 }
 
 fn directory() -> PathBuf {
@@ -70,11 +114,30 @@ pub fn configure(builder: Builder<Wry>, mut context: Context<Wry>) -> (Builder<W
     (builder, context)
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserTiming {
+    opened_settings: bool,
+    snapshot_request_ms: Option<u64>,
+    snapshot_response_ms: Option<u64>,
+    dashboard_dom_ms: Option<u64>,
+    probe_start_ms: u64,
+    probe_end_ms: u64,
+}
+
 #[tauri::command]
-pub async fn native_stage(stage: String) -> Result<()> {
+pub async fn native_stage(stage: String, timing: Option<BrowserTiming>) -> Result<()> {
     if !matches!(
         stage.as_str(),
-        "ready" | "passed" | "dashboard" | "projects" | "settings" | "overview"
+        "ready"
+            | "passed"
+            | "dashboard"
+            | "projects"
+            | "settings"
+            | "overview"
+            | "details"
+            | "logs"
+            | "about"
     ) {
         return Err("Unknown test stage".into());
     }
@@ -84,13 +147,24 @@ pub async fn native_stage(stage: String) -> Result<()> {
     fs::create_dir(dir.join(format!("{stage}-{pid}"))).map_err(|e| e.to_string())?;
     if stage == "ready" {
         let rendered = elapsed_ms();
+        let timing = timing.ok_or("Missing browser timings")?;
+        if timing.opened_settings != dir.join(format!("tray-{pid}")).is_dir() {
+            return Err("Did not open the requested tray destination".into());
+        }
         worker(move || {
             let checkpoints = serde_json::json!({
                 "appBuiltMs": BUILT.get(),
-                "setupMs": SETUP.get(),
+                "windowStartMs": WINDOW_START.get(),
+                "setupMs": WINDOW.get(),
+                "workspaceStartMs": WORKSPACE_START.get(),
                 "workspaceOpenMs": WORKSPACE.get(),
                 "pageLoadedMs": PAGE.get(),
                 "renderedMs": rendered,
+                "snapshotRequestMs": timing.snapshot_request_ms,
+                "snapshotResponseMs": timing.snapshot_response_ms,
+                "dashboardDomMs": timing.dashboard_dom_ms,
+                "probeStartMs": timing.probe_start_ms,
+                "probeEndMs": timing.probe_end_ms,
             });
             fs::write(dir.join(format!("timing-{pid}")), checkpoints.to_string())
                 .map_err(|e| e.to_string())?;

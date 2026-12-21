@@ -602,7 +602,7 @@ async fn hide_window(window: WebviewWindow) -> Result<()> {
 }
 #[tauri::command]
 async fn show_dashboard(app: AppHandle, page: String) -> Result<()> {
-    tray::dashboard(&app, &page)
+    worker(move || tray::dashboard(&app, &page)).await
 }
 #[tauri::command]
 async fn open_tray(app: AppHandle) -> Result<()> {
@@ -640,7 +640,7 @@ async fn quit(app: AppHandle) -> Result<()> {
 fn request_quit(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         if let Err(e) = quit(app.clone()).await {
-            let _ = tray::dashboard(&app, "logs");
+            tray::request_dashboard(&app, "logs");
             app.dialog()
                 .message(e)
                 .title("Unable to stop services")
@@ -688,7 +688,7 @@ fn main() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(updates::Session::default())
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            let _ = tray::dashboard(app, "overview");
+            tray::request_dashboard(app, "overview");
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -722,7 +722,7 @@ fn main() {
             app.manage(CancelTemplate::default());
             app.manage(ChosenModules::default());
             app.manage(composer::Jobs::default());
-            startup::open_workspace(app.handle(), workspace)?;
+            startup::open_workspace(app.handle(), workspace);
             let handle = app.handle().clone();
             std::thread::spawn(move || monitor_services(handle));
             Ok(())
@@ -844,7 +844,7 @@ fn main() {
                 ..
             }
         ) {
-            let _ = tray::dashboard(app, "overview");
+            tray::request_dashboard(app, "overview");
         }
         if let RunEvent::ExitRequested {
             api, code: None, ..

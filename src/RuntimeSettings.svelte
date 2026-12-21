@@ -450,7 +450,7 @@
             <h3 id="startInTray-label">Start in the {trayName}</h3>
             <p id="startInTray-help" class="meta">
               {#if trayAvailable}
-                Keep the dashboard hidden until you open it from the {trayName}.
+                Save memory by loading the dashboard only when you open it.
               {:else}
                 The {trayName} is unavailable. LiteAMP will open the dashboard.
               {/if}

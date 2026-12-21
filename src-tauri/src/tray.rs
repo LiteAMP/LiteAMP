@@ -4,6 +4,7 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 };
+use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_positioner::{on_tray_event, Position, WindowExt};
 
 pub fn setup(app: &AppHandle) -> tauri::Result<()> {
@@ -23,11 +24,7 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
-            "dashboard" => {
-                if let Err(e) = dashboard(app, "overview") {
-                    eprintln!("Could not open the dashboard. {e}");
-                }
-            }
+            "dashboard" => request_dashboard(app, "overview"),
             "quick" => open_from_tray(app, false),
             "stop-quit" => crate::request_quit(app.clone()),
             _ => {}
@@ -112,6 +109,25 @@ fn position(window: &WebviewWindow) -> tauri::Result<()> {
     Ok(())
 }
 
+// Never construct a WebView synchronously in a tray, single-instance or
+// reopen callback. WebView2 needs the native event loop to be running.
+pub fn request_dashboard(app: &AppHandle, page: &'static str) {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Err(error) = dashboard(&app, page) {
+            let handle = app.clone();
+            app.dialog()
+                .message(error)
+                .title("Could not open LiteAMP")
+                .show(move |_| {
+                    if handle.tray_by_id("liteamp").is_none() {
+                        crate::request_quit(handle);
+                    }
+                });
+        }
+    });
+}
+
 pub fn dashboard(app: &AppHandle, page: &str) -> Result<(), String> {
     if !matches!(
         page,
@@ -129,17 +145,54 @@ pub fn dashboard(app: &AppHandle, page: &str) -> Result<(), String> {
     ) {
         return Err("Unknown dashboard page.".into());
     }
-    let main = app
-        .get_webview_window("main")
-        .ok_or("The dashboard is unavailable.")?;
+    // A tray click, a second launch and a service error can all request
+    // the same first window. Only workers take this lock.
+    static OPEN: Mutex<()> = Mutex::new(());
+    let _guard = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+    if app
+        .try_state::<crate::Engine>()
+        .is_none_or(|s| s.quitting.load(std::sync::atomic::Ordering::Acquire))
+    {
+        return Ok(());
+    }
+    let (main, created) = match app.get_webview_window("main") {
+        Some(window) => (window, false),
+        None => {
+            let mut config = app
+                .config()
+                .app
+                .windows
+                .iter()
+                .find(|w| w.label == "main")
+                .ok_or("Missing dashboard configuration.")?
+                .clone();
+            // An event sent before the first Svelte subscription would be lost.
+            if page != "overview" {
+                config.url = WebviewUrl::App(format!("index.html#{page}").into());
+            }
+            #[cfg(feature = "native-test")]
+            crate::native_test::window_start();
+            let window = WebviewWindowBuilder::from_config(app, &config)
+                .and_then(|builder| builder.build())
+                .map_err(|e| e.to_string())?;
+            #[cfg(feature = "native-test")]
+            crate::native_test::window_created();
+            (window, true)
+        }
+    };
     if let Some(tray) = app.get_webview_window("tray") {
         let _ = tray.hide();
     }
     // Window managers may decline focus or unminimize on a hidden window.
     // Neither should prevent opening the dashboard from the tray.
-    let _ = main.unminimize();
+    if !created {
+        let _ = main.unminimize();
+    }
     main.show().map_err(|e| e.to_string())?;
     let _ = main.set_focus();
+    if created {
+        return Ok(());
+    }
     // Reopening the hidden dashboard should not navigate away from an editor.
     // Explicit tray destinations such as Logs still select the requested page.
     if page == "overview"

@@ -48,11 +48,17 @@ npm run native:build
 npm run native:test
 ```
 
-The optimized test binary lives under `target/native-test`. It opens a temporary Welcome workspace with services off and a separate app identifier. It measures the first launch and three repeats in that workspace. Startup runs from launching the executable until the WebView lays out the enabled Welcome button and reaches the next animation frame. The harness checks for readiness every 10 ms. The machine stays running and OS caches remain intact.
+The optimized test binary lives under `target/native-test`. It uses a temporary Welcome workspace, a separate app identifier and no running services. The first four launches measure the dashboard. The report shows the first launch separately and calculates medians from the three repeats. The machine stays running and OS caches remain intact.
 
-The second table times startup from entry into Rust `main`. It records when the Tauri builder returns, when setup begins after window creation, when the workspace opens, when the main page finishes loading and when the dashboard signals readiness. These checkpoints share one clock and can overlap. A gap between the overall startup time and the last checkpoint includes process creation and the delay in detecting readiness.
+Startup runs from launching the executable until the WebView lays out the enabled Welcome button and reaches the next animation frame. The harness checks for readiness every 10 ms. After three seconds idle, it records memory for the main process and its observed process tree. It then opens Projects and Settings, returns to Overview and checks for a clean quit.
 
-After three seconds idle, the harness records the main process and the sum for its observed process tree. It then opens Projects and Settings, returns to Overview and checks for a clean quit. Linux CI uses Xvfb and software rendering. To reproduce it on a headless Linux machine with Xvfb, xauth and D-Bus installed, replace the second command with
+The fifth launch enables **Start in tray** in the temporary workspace only. When the tray registers, LiteAMP checks that no WebViews exist. The harness records time to tray and idle memory, then requests Settings from the tray and checks the return to Overview. The report measures this second interval separately and samples memory again with the dashboard open. If tray registration is unavailable, the test verifies that the dashboard opens automatically. The JSON report keeps both outcomes under `trayLaunch`, outside the foreground medians. For a successful tray launch, `dashboard.startupMs` includes the wait for the idle sample and `openToDashboardMs` starts at the request to open Settings.
+
+**Startup checkpoints** are cumulative milliseconds from Rust `main`. The harness records when Tauri finishes building the app, when opening the workspace begins and ends (`workspaceStartMs`, `workspaceOpenMs`), when window creation starts and finishes (`windowStartMs`, `setupMs`), when the page loads and when the dashboard signals readiness. The wall time also includes process creation and the delay in detecting readiness.
+
+**WebView checkpoints** use a separate clock that starts at page navigation. They show the initial snapshot request and response, when the dashboard appears in the DOM and when the readiness check starts and finishes. Missing optional checkpoints are omitted from JSON. Only fields available in all three repeats receive a median.
+
+Linux CI uses Xvfb and software rendering. To reproduce it on a headless Linux machine with Xvfb, xauth and D-Bus installed, replace the second command with
 
 ```sh
 GDK_BACKEND=x11 LIBGL_ALWAYS_SOFTWARE=1 WEBKIT_DISABLE_DMABUF_RENDERER=1 \

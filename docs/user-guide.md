@@ -287,12 +287,12 @@ Changes in **Settings → General** save immediately, even with services running
 | --- | --- |
 | **Open LiteAMP when I sign in** | Launches the app for your account. After moving the app, turn this off and back on from its new location. |
 | **Start project services** | Runs **Start project** for the last selection, including enabled databases and mail capture, without opening a browser. |
-| **Start in the system tray** | Keeps the dashboard hidden on launch. It opens if the tray is unavailable or automatic startup fails. |
+| **Start in the system tray** | Starts LiteAMP without loading the dashboard. Open it when you need it. It opens automatically if the tray is unavailable or service startup fails. |
 | **Close to the system tray** | Under **Window behavior**, hides the window immediately on close and leaves services as they are, even when all are stopped. |
 
 Starting services, starting hidden and closing to the tray are independent and default to off. You can also check **Always close to the system tray without asking** in the close prompt and choose **Save & hide**. Without this preference or a working tray, closing a running project asks for confirmation.
 
-Choose **Dashboard** from the tray menu or launch LiteAMP again to return to the workspace without restarting services. Use **Stop & Quit** to stop managed processes and exit.
+Choose **Dashboard** from the tray menu or launch LiteAMP again to return to the workspace without restarting services. Daily update checks begin when the dashboard first opens. Use **Stop & Quit** to stop managed processes and exit.
 
 ## Runtime settings
 

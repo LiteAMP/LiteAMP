@@ -23,14 +23,11 @@
     type ProjectSaveMode,
     type Theme,
   } from './workspace'
-  import About from './About.svelte'
   import Avatar from './Avatar.svelte'
   import Badge from './Badge.svelte'
   import Controls from './Controls.svelte'
-  import Details from './Details.svelte'
   import Icon from './Icon.svelte'
   import LogList from './LogList.svelte'
-  import Logs from './Logs.svelte'
   import Modal from './Modal.svelte'
 
   type View =
@@ -69,9 +66,6 @@
     return value === 'dark' || value === 'light' ? value : 'system'
   }
 
-  let theme = $state<Theme>(readTheme())
-  let systemDark = $state(appearance.matches)
-  const dark = $derived(theme === 'system' ? systemDark : theme === 'dark')
   let workspace = $state.raw<Snapshot>()
   let task = $state<Progress | null>(null)
   let remoteBusy = $state(false)
@@ -105,6 +99,29 @@
   let noticeTimer: ReturnType<typeof setTimeout>
   let refreshId = 0
   let startupSeconds = $state(0)
+  // Subscribe before the first read so changes during startup can supersede it.
+  // Overlap native work with reading the theme and mounting the interface.
+  const subscription = desktop ? api.subscribe(receive).catch((err) => {
+    error = errorText(err)
+  }) : undefined
+  if (desktop) void refresh()
+
+  let theme = $state<Theme>(readTheme())
+  let systemDark = $state(appearance.matches)
+  const dark = $derived(theme === 'system' ? systemDark : theme === 'dark')
+  let aboutModule = $state.raw<Promise<typeof import('./About.svelte')>>()
+  const scheduleUpdates = $derived(!tray && !!workspace && !aboutModule)
+  $effect(() => {
+    if (!scheduleUpdates) return
+    // The daily check must also start when the dashboard stays hidden in the tray.
+    const timer = setTimeout(loadAbout, 1000)
+    return () => clearTimeout(timer)
+  })
+
+  function loadAbout() {
+    aboutModule ??= import('./About.svelte')
+  }
+
   const waitingForDatabase = $derived(
     (task?.title === 'Starting' || task?.title === 'Restarting') &&
       task.services.some((id) => id === 'mysql' || id === 'postgresql'),
@@ -154,6 +171,7 @@
 
   function show(next: View) {
     if (dataBusy) return
+    if (next.kind === 'about') loadAbout()
     query = ''
     mobileNav = false
     error = ''
@@ -197,15 +215,22 @@
     if ((task || dataBusy) && !force) return
     const id = ++refreshId
     try {
+      if (!tray && id === 1) performance.mark('liteamp:snapshot-request')
       const snapshot = await api.snapshot()
+      if (!tray && id === 1) performance.mark('liteamp:snapshot-response')
       if (id !== refreshId) return
       if (
         (view?.kind === 'details' || view?.kind === 'siteTools' || view?.kind === 'created' || view?.kind === 'stopWeb') &&
         snapshot.selected !== workspace?.selected
       )
         dismiss()
-      if (!tray && !workspace && snapshot.launchError) error = snapshot.launchError
+      const firstDashboard = !tray && !workspace
+      if (firstDashboard && snapshot.launchError) error = snapshot.launchError
       workspace = snapshot
+      if (firstDashboard) {
+        await tick()
+        performance.mark('liteamp:dashboard-dom')
+      }
     } catch (err) {
       if (id === refreshId) error = errorText(err)
     }
@@ -250,10 +275,6 @@
 
   onMount(() => {
     if (!desktop) return
-    const subscription = api.subscribe(receive).catch((err) => {
-      error = errorText(err)
-    })
-    void refresh()
     const syncAppearance = () => (systemDark = appearance.matches)
     const syncTheme = () => (theme = readTheme())
     const hideCredentials = () => {
@@ -263,7 +284,7 @@
     window.addEventListener('storage', syncTheme)
     window.addEventListener('blur', hideCredentials)
     return () => {
-      subscription.then((unlisten) => unlisten?.())
+      subscription?.then((unlisten) => unlisten?.())
       appearance.removeEventListener('change', syncAppearance)
       window.removeEventListener('storage', syncTheme)
       window.removeEventListener('blur', hideCredentials)
@@ -947,7 +968,13 @@
           <p class="field-error break" role="alert">{errorText(err)}</p>
         {/await}
       {:else if page === 'Logs'}
-        <Logs entries={data.logs} save={(text) => request(() => api.exportLogs(text))} />
+        {#await import('./Logs.svelte')}
+          <p class="meta" role="status">Opening logs…</p>
+        {:then { default: Logs }}
+          <Logs entries={data.logs} save={(text) => request(() => api.exportLogs(text))} />
+        {:catch err}
+          <p class="field-error break" role="alert">{errorText(err)}</p>
+        {/await}
       {/if}
       {#if composerModule}
         <div hidden={page !== 'Composer'}>
@@ -1103,17 +1130,24 @@
       {@const id = view.id}
       {@const service = data.services.find((s) => s.id === id)}
       {#if service}
-        {#key service.running}
-          <Details
-            {project}
-            {service}
-            {disabled}
-            {dismiss}
-            settings={() => go('Settings', service.missing ? 'runtimes' : id)}
-            toggle={() => toggle(service)}
-            restart={() => run('restart', id)}
-          />
-        {/key}
+        {@const title = serviceName(id, project)}
+        {#await import('./Details.svelte')}
+          <Modal {title} {dismiss}><p role="status">Opening service details…</p></Modal>
+        {:then { default: Details }}
+          {#key service.running}
+            <Details
+              {project}
+              {service}
+              {disabled}
+              {dismiss}
+              settings={() => go('Settings', service.missing ? 'runtimes' : id)}
+              toggle={() => toggle(service)}
+              restart={() => run('restart', id)}
+            />
+          {/key}
+        {:catch err}
+          <Modal {title} {dismiss}><p class="break" role="alert">{errorText(err)}</p></Modal>
+        {/await}
       {/if}
     {:else if view?.kind === 'switch' || view?.kind === 'pins'}
       {@const pinning = view.kind === 'pins'}
@@ -1286,19 +1320,32 @@
       </Modal>
     {/if}
   </div>
-  {#if !tray}
-    <About
-      open={view?.kind === 'about'}
-      {dismiss}
-      {refresh}
-      {disabled}
-      {settingsEdited}
-      {composerBusy}
-      {running}
-      platform={data.platform}
-      bind:available={updateAvailable}
-      bind:updating={updatingApp}
-    />
+  {#if !tray && aboutModule}
+    {#await aboutModule}
+      {#if view?.kind === 'about'}
+        <Modal title="About LiteAMP" {dismiss}><p role="status">Opening About LiteAMP…</p></Modal>
+      {/if}
+    {:then { default: About }}
+      <About
+        open={view?.kind === 'about'}
+        {dismiss}
+        {refresh}
+        {disabled}
+        {settingsEdited}
+        {composerBusy}
+        {running}
+        platform={data.platform}
+        bind:available={updateAvailable}
+        bind:updating={updatingApp}
+      />
+    {:catch err}
+      {#if view?.kind === 'about'}
+        <Modal title="About LiteAMP" {dismiss}>
+          <p class="break" role="alert">{errorText(err)}</p>
+          <button class="btn" onclick={() => (aboutModule = import('./About.svelte'))}>Retry</button>
+        </Modal>
+      {/if}
+    {/await}
   {/if}
 {:else}
   <div class="blank startup">

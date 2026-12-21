@@ -13,10 +13,7 @@ fn show_on_launch(launch: LaunchPreferences, tray_available: bool) -> bool {
     !launch.start_in_tray || !tray_available
 }
 
-pub fn open_workspace(app: &AppHandle, mut workspace: Workspace) -> tauri::Result<()> {
-    let main = app
-        .get_webview_window("main")
-        .ok_or(tauri::Error::WindowNotFound)?;
+pub fn open_workspace(app: &AppHandle, mut workspace: Workspace) {
     let launch = workspace.launch_preferences();
     let visible = show_on_launch(launch, workspace.tray);
 
@@ -38,22 +35,19 @@ pub fn open_workspace(app: &AppHandle, mut workspace: Workspace) -> tauri::Resul
             if failed && !visible && !state.quitting.load(Ordering::Acquire) {
                 // The first snapshot contains the explanation. This works
                 // even when the webview hasn't installed its listeners yet.
-                if let Some(window) = handle.get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = window.set_focus();
-                }
+                crate::tray::request_dashboard(&handle, "overview");
             }
         });
     } else {
         let _ = app.state::<Engine>().ready.set(Ok(Mutex::new(workspace)));
     }
-    // The main window is constructed hidden to avoid flashing the dashboard.
-    // Never hide it here, since a second launch may already have revealed it.
+    // Services can now start while the WebView initializes. A successful
+    // tray-only launch doesn't need a browser process until the first click.
+    #[cfg(feature = "native-test")]
+    crate::native_test::check_tray_launch(app, visible);
     if visible {
-        main.show()?;
-        let _ = main.set_focus();
+        crate::tray::request_dashboard(app, "overview");
     }
-    Ok(())
 }
 
 fn executable(_app: &AppHandle) -> Result<PathBuf> {
