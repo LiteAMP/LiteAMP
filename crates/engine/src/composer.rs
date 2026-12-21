@@ -9,6 +9,8 @@ use crate::{
 use serde::Serialize;
 #[cfg(test)]
 mod tests;
+#[cfg(windows)]
+mod windows_terminal;
 #[cfg(unix)]
 use std::fs;
 use std::{
@@ -409,13 +411,7 @@ impl ProjectCli {
             None
         };
         #[cfg(windows)]
-        let mut cmd = {
-            use std::os::windows::process::CommandExt;
-            let system = env::var_os("SystemRoot").ok_or("Cannot find the system directory.")?;
-            let mut cmd = Command::new(PathBuf::from(system).join("System32/cmd.exe"));
-            cmd.arg("/d").creation_flags(0x10);
-            cmd
-        };
+        let mut cmd = windows_terminal::command()?;
         #[cfg(target_os = "linux")]
         let mut cmd = {
             let mut cmd = Command::new("x-terminal-emulator");
@@ -449,9 +445,12 @@ impl ProjectCli {
             fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).map_err(err)?;
             cmd.args(["-a", "Terminal"]).arg(script);
         }
-        cmd.current_dir(root)
-            .spawn()
-            .map_err(|e| format!("Could not open the terminal. {e}"))?;
-        Ok(())
+        #[cfg(windows)]
+        let started = windows_terminal::open(&cmd, root);
+        #[cfg(unix)]
+        let started = cmd.current_dir(root).spawn();
+        started
+            .map(drop)
+            .map_err(|e| format!("Could not open the terminal. {e}"))
     }
 }
